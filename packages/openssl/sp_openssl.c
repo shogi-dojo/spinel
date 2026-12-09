@@ -1667,6 +1667,27 @@ const char *sp_ed25519_sign(const char *seed, const char *data) {
 #endif
 }
 
+/* The 32 public bytes of the Ed25519 key with this seed. */
+const char *sp_ed25519_public(const char *seed) {
+#if defined(EVP_PKEY_ED25519)
+  static SP_TLS unsigned char public_key[32];
+  size_t length = sizeof public_key;
+  EVP_PKEY *key;
+  int ok;
+  sp_ssl_errbuf[0] = 0;
+  key = seed && sp_str_byte_len(seed) == 32 ?
+    EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, (const unsigned char *)seed, 32) : NULL;
+  ok = key && EVP_PKEY_get_raw_public_key(key, public_key, &length) == 1 && length == sizeof public_key;
+  EVP_PKEY_free(key);
+  ERR_clear_error();
+  if (!ok) return sp_ec_fail("Ed25519 public key unavailable");
+  sp_ffi_bin_len = (int)length;
+  return (const char *)public_key;
+#else
+  return sp_ec_fail("Ed25519 is unavailable in the linked OpenSSL");
+#endif
+}
+
 sp_int sp_ed25519_verify(const char *seed, const char *signature, const char *data, sp_int digest) {
 #if defined(EVP_PKEY_ED25519)
   sp_ssl_errbuf[0] = 0;
@@ -1698,6 +1719,51 @@ sp_int sp_ed25519_verify(const char *seed, const char *signature, const char *da
   EVP_PKEY_free(key);
   ERR_clear_error();
   if (result < 0 && initialized) sp_ssl_note("Ed25519 verification failed");
+  return result;
+#else
+  sp_ssl_note("Ed25519 is unavailable in the linked OpenSSL");
+  return -1;
+#endif
+}
+
+/* Ed25519 verification with the raw 32-byte public key, the half a JWK's x
+   or a SubjectPublicKeyInfo carries: 1 when it verifies, 0 when it does not,
+   -1 with the reason in sp_ssl_errbuf when the key or digest is refused. */
+sp_int sp_ed25519_verify_public(const char *public_key, const char *signature, const char *data, sp_int digest) {
+#if defined(EVP_PKEY_ED25519)
+  sp_ssl_errbuf[0] = 0;
+  const EVP_MD *md = digest ? ((sp_verify_digest *)(intptr_t)digest)->md : NULL;
+  EVP_PKEY *key = sp_str_byte_len(public_key) == 32 ?
+    EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, (const unsigned char *)public_key, 32) : NULL;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  int result = -1;
+  int initialized = key && ctx && EVP_DigestVerifyInit(ctx, NULL, md, NULL, key) == 1;
+  if (initialized)
+    result = EVP_DigestVerify(ctx, (const unsigned char *)signature, sp_str_byte_len(signature),
+                              (const unsigned char *)data, sp_str_byte_len(data));
+  else if (!key)
+    sp_ssl_note("Ed25519 public key must be 32 bytes");
+  else {
+    const char *reason, *detail = NULL;
+    int flags = 0;
+#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+    unsigned long error = ERR_get_error_all(NULL, NULL, NULL, &detail, &flags);
+#else
+    unsigned long error = ERR_get_error_line_data(NULL, NULL, &detail, &flags);
+#endif
+    reason = ERR_reason_error_string(error);
+    snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "EVP_DigestVerifyInit: %s%s%s%s",
+             reason ? reason : "verification failed",
+             detail && (flags & ERR_TXT_STRING) ? " (" : "",
+             detail && (flags & ERR_TXT_STRING) ? detail : "",
+             detail && (flags & ERR_TXT_STRING) ? ")" : "");
+  }
+  EVP_MD_CTX_free(ctx);
+  EVP_PKEY_free(key);
+  ERR_clear_error();
+  /* A malformed signature is an answer, not an error: CRuby's verify says
+     false for it. */
+  if (result < 0 && initialized) result = 0;
   return result;
 #else
   sp_ssl_note("Ed25519 is unavailable in the linked OpenSSL");
@@ -1927,9 +1993,29 @@ const char *sp_pkey_read(const char *data) {
     ERR_clear_error();
     return r;
   }
+#if defined(EVP_PKEY_ED25519)
+  /* An Ed25519 key: 4 and its 32 public bytes, or 5 and its 32-byte seed. */
+  if (EVP_PKEY_base_id(k) == EVP_PKEY_ED25519) {
+    size_t len = 32;
+    int ok = priv > 0 ?
+      EVP_PKEY_get_raw_private_key(k, out + 1, &len) == 1 :
+      EVP_PKEY_get_raw_public_key(k, out + 1, &len) == 1;
+    if (priv < 0 && !ok) {
+      len = 32;
+      ok = EVP_PKEY_get_raw_private_key(k, out + 1, &len) == 1;
+      priv = ok ? 1 : 0;
+    }
+    EVP_PKEY_free(k);
+    ERR_clear_error();
+    if (!ok || len != 32) return sp_ec_fail("Ed25519 key without its key bytes");
+    out[0] = (unsigned char)(priv > 0 ? 5 : 4);
+    sp_ffi_bin_len = 33;
+    return sp_pkey_read_buf;
+  }
+#endif
   if (EVP_PKEY_base_id(k) != EVP_PKEY_EC) {
     char why[128];
-    snprintf(why, sizeof why, "unsupported key type: %s (this package reads EC and RSA keys)",
+    snprintf(why, sizeof why, "unsupported key type: %s (this package reads EC, RSA and Ed25519 keys)",
              sp_pkey_kind(EVP_PKEY_base_id(k)));
     EVP_PKEY_free(k);
     ERR_clear_error();
