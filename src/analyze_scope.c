@@ -4070,12 +4070,13 @@ static int sg_contains_in(const NodeTable *nt, int root, int id, int depth, int 
   if (root < 0 || root >= nt->count || depth > 300) return 0;
   if (root == id) return 1;
   if (skip_defs && depth > 0 && nt_kind(nt, root) == NK_DefNode) return 0;
-  const SpNode *nd = &nt->nodes[root];
   for (int i = 0, _nr = nt_num_refs(nt, root); i < _nr; i++)
     if (sg_contains_in(nt, nt_ref_at(nt, root, i), id, depth + 1, skip_defs)) return 1;
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++)
-      if (sg_contains_in(nt, nd->a[i].ids[j], id, depth + 1, skip_defs)) return 1;
+  for (int i = 0, _na = nt_num_arrs(nt, root); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, root, i, &_an);
+    for (int j = 0; j < _an; j++)
+      if (sg_contains_in(nt, _ids[j], id, depth + 1, skip_defs)) return 1;
+  }
   return 0;
 }
 
@@ -4564,14 +4565,7 @@ static int an_block_env_walk(const NodeTable *nt, int node, int level, ANameSet 
   if (nt_is_class_mod_def_kind(k)) return 0;
   if (k == NK_YieldNode) {
     if (!yields) return 1;
-    *yields |= 1;
-  }
-  /* a regex's named captures write the locals they name through a writer of their own, which does not know a cell */
-  if (k == NK_MatchWriteNode && yields) {
-    int tn = 0;
-    const int *tv = nt_arr(nt, node, "targets", &tn);
-    for (int i = 0; i < tn; i++)
-      if (nt_int(nt, tv[i], "depth", 0) >= level) *yields |= 2;
+    *yields = 1;
   }
   if ((k == NK_LocalVariableReadNode || k == NK_LocalVariableWriteNode || k == NK_LocalVariableOperatorWriteNode ||
        k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode || k == NK_LocalVariableTargetNode) &&
@@ -4586,9 +4580,9 @@ static int an_block_env_walk(const NodeTable *nt, int node, int level, ANameSet 
 int an_block_captures(const NodeTable *nt, int node, int level) {
   return an_block_env_walk(nt, node, level, NULL, NULL);
 }
-/* ...the names of those locals into `names`, and in *yields (a bit mask) whether the subtree yields (1) or writes
-   one of them through a regex's named capture (2) (the environment a
-   define_method block closes over: scope_env_link). The names one block binds carry the block's tag (a slot), so a name the block reads from the
+/* ...the names of those locals into `names`, and in *yields whether the subtree yields
+   (the environment a define_method block closes over: scope_env_link). The names one
+   block binds carry the block's tag (a slot), so a name the block reads from the
    method is never one it binds too. */
 void an_block_env(const NodeTable *nt, int block, ANameSet *names, int *yields) {
   *yields = 0;
@@ -4596,11 +4590,10 @@ void an_block_env(const NodeTable *nt, int block, ANameSet *names, int *yields) 
 }
 const char *an_block_env_gap(const NodeTable *nt, int block) {
   ANameSet none = {0};
-  int gaps;
-  an_block_env(nt, block, &none, &gaps);
+  int yields;
+  an_block_env(nt, block, &none, &yields);
   free(none.v);
-  return gaps & 1 ? "yields to that method's block" :
-         gaps & 2 ? "writes a local of that method through a regex's named capture" : NULL;
+  return yields ? "yields to that method's block" : NULL;
 }
 
 /* Can `obj.define_singleton_method(name) { ... }` become a method of the
@@ -8378,7 +8371,8 @@ static void check_blk_param_writes_in(Compiler *c, int node, const char *bp,
   if ((nt_is_block_kind(k)) &&
       nt_scope_has_local(nt, node, bp)) return;
   if (k == NK_LocalVariableWriteNode || k == NK_LocalVariableOperatorWriteNode ||
-      k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode) {
+      k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode ||
+      k == NK_LocalVariableTargetNode) {
     const char *wn = nt_str(nt, node, "name");
     if (wn && sp_streq(wn, bp)) {
       char msg[512];

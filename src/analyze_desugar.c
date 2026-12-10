@@ -16,6 +16,7 @@
 #include "implied_calls.h"
 #include "method_table_check.h"
 #include "pre_const.h"
+#include "ct_eval.h"
 #include <stdio.h>
 #include <ctype.h>
 #include <limits.h>
@@ -2081,10 +2082,11 @@ static int me_count_writes(const NodeTable *nt, int n, const char *v) {
   int cnt = 0;
   if ((nt_is_lvar_write_kind(k)) &&
       nt_str(nt, n, "name") && sp_streq(nt_str(nt, n, "name"), v)) cnt++;
-  const SpNode *nd = &nt->nodes[n];
   for (int j = 0, _nr = nt_num_refs(nt, n); j < _nr; j++) cnt += me_count_writes(nt, nt_ref_at(nt, n, j), v);
-  for (int j = 0; j < nd->na; j++)
-    for (int k2 = 0; k2 < nd->a[j].n; k2++) cnt += me_count_writes(nt, nd->a[j].ids[k2], v);
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+    for (int k2 = 0; k2 < _an; k2++) cnt += me_count_writes(nt, _ids[k2], v);
+  }
   return cnt;
 }
 /* Does class_eval call `call` run its block as statements of the body it
@@ -5378,10 +5380,11 @@ static int mrv_no_scope(const NodeTable *nt, int root, int depth) {
   NodeKind k = nt_kind(nt, root);
   if (k == NK_BlockNode || k == NK_LambdaNode || k == NK_DefNode || k == NK_ClassNode ||
       k == NK_ModuleNode || k == NK_SingletonClassNode) return 0;
-  const SpNode *nd = &nt->nodes[root];
   for (int i = 0, _nr = nt_num_refs(nt, root); i < _nr; i++) if (!mrv_no_scope(nt, nt_ref_at(nt, root, i), depth + 1)) return 0;
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++) if (!mrv_no_scope(nt, nd->a[i].ids[j], depth + 1)) return 0;
+  for (int i = 0, _na = nt_num_arrs(nt, root); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, root, i, &_an);
+    for (int j = 0; j < _an; j++) if (!mrv_no_scope(nt, _ids[j], depth + 1)) return 0;
+  }
   return 1;
 }
 static int mrv_may_be_string(TyKind t) { return ty_is_string(t) || t == TY_POLY; }
@@ -5405,10 +5408,11 @@ static int mrv_writes(const NodeTable *nt, int root, const char *vn, int depth) 
   NodeKind k = nt_kind(nt, root);
   if ((nt_is_var_write_kind(k) || nt_is_var_target_kind(k)) &&
       (!vn || sp_streq(nt_str(nt, root, "name"), vn))) return 1;
-  const SpNode *nd = &nt->nodes[root];
   for (int i = 0, _nr = nt_num_refs(nt, root); i < _nr; i++) if (mrv_writes(nt, nt_ref_at(nt, root, i), vn, depth + 1)) return 1;
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++) if (mrv_writes(nt, nd->a[i].ids[j], vn, depth + 1)) return 1;
+  for (int i = 0, _na = nt_num_arrs(nt, root); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, root, i, &_an);
+    for (int j = 0; j < _an; j++) if (mrv_writes(nt, _ids[j], vn, depth + 1)) return 1;
+  }
   return 0;
 }
 /* The read of the variable a write node names (`x = v`, `@v ||= e`), or -1
@@ -6763,12 +6767,13 @@ static int cvb_scan(const NodeTable *nt, int n, int *word) {
     }
     default: break;
   }
-  const SpNode *nd = &nt->nodes[n];
   for (int j = 0, nr = nt_num_refs(nt, n); j < nr; j++)
     if (!cvb_scan(nt, nt_ref_at(nt, n, j), word)) return 0;
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++)
-      if (!cvb_scan(nt, nd->a[j].ids[q], word)) return 0;
+  for (int j = 0, na = nt_num_arrs(nt, n); j < na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+    for (int q = 0; q < _an; q++)
+      if (!cvb_scan(nt, _ids[q], word)) return 0;
+  }
   return 1;
 }
 /* A class body's `-> { public }.call` or `proc { private }.call`: the lambda runs at once, so its visibility word sets
@@ -8757,6 +8762,16 @@ static const char *engine_written(NodeTable *nt, int id) {
    the one it is)? Such a node's constant lookups and writes start from that
    namespace, not Object. */
 static int engine_lexically_nested(NodeTable *nt, int id) {
+  /* (by the parent map where every node on id's way up is one node's alone: a body around id is the body that
+     way enters a header by, as mo_def_is_toplevel reads it) */
+  const int *par = nt_parents(nt);
+  int tree = par != NULL && id >= 0;
+  for (int q = id; tree && q >= 0; q = par[q]) if (q >= nt->par_cap || nt->par_nref[q] > 1) tree = 0;
+  if (tree) {
+    for (int prev = id, n = par[id]; n >= 0; prev = n, n = par[n])
+      if ((class_def_opens_cref(nt, n) || nt_kind(nt, n) == NK_SingletonClassNode) && prev == class_def_body(nt, n)) return 1;
+    return 0;
+  }
   for (int n = 0; n < nt->count; n++) {
     if (n == id || (!class_def_opens_cref(nt, n) && nt_kind(nt, n) != NK_SingletonClassNode)) continue;
     if (nt_subtree_contains(nt, class_def_body(nt, n), id)) return 1;
@@ -8788,7 +8803,18 @@ static int mo_def_is_toplevel(NodeTable *nt, int def) {
   if (k == NK_ConstantPathNode) ans = engine_parent_is_object(nt, cp);
   else if (k == NK_ConstantReadNode) {
     ans = 1;
-    for (int n = 0; ans && n < nt->count; n++) {
+    /* (the bodies around def are its ancestors' in the parent map, where every node on the way up is one node's
+       alone: a body around def is the body its path up enters a header by) */
+    const int *par = nt_parents(nt);
+    int tree = par != NULL;
+    for (int q = def; tree && q >= 0; q = par[q]) if (q >= nt->par_cap || nt->par_nref[q] > 1) tree = 0;
+    for (int prev = def, n = tree ? par[def] : -1; ans && n >= 0; prev = n, n = par[n]) {
+      if (!class_def_opens_cref(nt, n) && nt_kind(nt, n) != NK_SingletonClassNode) continue;
+      if (prev != class_def_body(nt, n)) continue;
+      const char *hn = nt_kind(nt, n) == NK_ClassNode ? class_def_name(nt, n) : NULL;
+      if (!hn || !sp_streq(hn, "Object") || !mo_def_is_toplevel(nt, n)) ans = 0;
+    }
+    for (int n = 0; !tree && ans && n < nt->count; n++) {
       if (n == def || (!class_def_opens_cref(nt, n) && nt_kind(nt, n) != NK_SingletonClassNode)) continue;
       if (!nt_subtree_contains(nt, class_def_body(nt, n), def)) continue;
       const char *hn = nt_kind(nt, n) == NK_ClassNode ? class_def_name(nt, n) : NULL;
@@ -17313,20 +17339,22 @@ static int fwd_subtree_writes(const NodeTable *nt, int e, const char *name, int 
     if (en && sp_streq(name, en)) return 1;
   }
   if (nt_is_block_kind(k)) inside = 1;
-  const SpNode *nd = &nt->nodes[e];
   for (int j = 0, _nr = nt_num_refs(nt, e); j < _nr; j++) if (fwd_subtree_writes(nt, nt_ref_at(nt, e, j), name, closures, inside)) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++)
-      if (fwd_subtree_writes(nt, nd->a[j].ids[k], name, closures, inside)) return 1;
+  for (int j = 0, _na = nt_num_arrs(nt, e); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, e, j, &_an);
+    for (int k = 0; k < _an; k++)
+      if (fwd_subtree_writes(nt, _ids[k], name, closures, inside)) return 1;
+  }
   return 0;
 }
 static int fwd_subtree_calls(const NodeTable *nt, int e) {
   if (e < 0 || e >= nt->count) return 0;
   if (nt_is_multi_src_kind(nt_kind(nt, e))) return 1;
-  const SpNode *nd = &nt->nodes[e];
   for (int j = 0, _nr = nt_num_refs(nt, e); j < _nr; j++) if (fwd_subtree_calls(nt, nt_ref_at(nt, e, j))) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) if (fwd_subtree_calls(nt, nd->a[j].ids[k])) return 1;
+  for (int j = 0, _na = nt_num_arrs(nt, e); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, e, j, &_an);
+    for (int k = 0; k < _an; k++) if (fwd_subtree_calls(nt, _ids[k])) return 1;
+  }
   return 0;
 }
 static int fwd_local_may_nil_d(Compiler *c, int cx, int depth);
@@ -17377,10 +17405,11 @@ static void fwi_walk(const NodeTable *nt, int e, int **path, int *np, int *cp) {
   }
   SP_VEC_ENSURE(*path, *cp, *np + 1, 64);
   (*path)[(*np)++] = e;
-  const SpNode *nd = &nt->nodes[e];
   for (int j = 0, nr = nt_num_refs(nt, e); j < nr; j++) fwi_walk(nt, nt_ref_at(nt, e, j), path, np, cp);
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) fwi_walk(nt, nd->a[j].ids[q], path, np, cp);
+  for (int j = 0, na = nt_num_arrs(nt, e); j < na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, e, j, &_an);
+    for (int q = 0; q < _an; q++) fwi_walk(nt, _ids[q], path, np, cp);
+  }
   (*np)--;
 }
 static void fwi_fresh(const NodeTable *nt) {
@@ -17473,11 +17502,12 @@ static int fwd_local_writes_nil_walk(Compiler *c, int e, const char *name, int t
     for_each_value_position(nt, nt_ref(nt, e, "value"), VP_AND_LEFT | VP_WRITES | VPS_ALL, fwd_nil_leaf, &a);
     if (a.hit) return 1;
   }
-  const SpNode *nd = &nt->nodes[e];
   for (int j = 0, nr = nt_num_refs(nt, e); j < nr; j++) if (fwd_local_writes_nil_walk(c, nt_ref_at(nt, e, j), name, 0, depth)) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++)
-      if (fwd_local_writes_nil_walk(c, nd->a[j].ids[q], name, 0, depth)) return 1;
+  for (int j = 0, na = nt_num_arrs(nt, e); j < na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, e, j, &_an);
+    for (int q = 0; q < _an; q++)
+      if (fwd_local_writes_nil_walk(c, _ids[q], name, 0, depth)) return 1;
+  }
   return 0;
 }
 /* May the local read cx, other than a block's own `&b`, answer nil where the
@@ -18659,12 +18689,13 @@ static void rsc_mark_nested_defs(const Compiler *c, const NodeTable *nt, int id,
     }
     if (nm && *nn < 4096) names[(*nn)++] = (char *)nm;
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++)
     rsc_mark_nested_defs(c, nt, nt_ref_at(nt, id, j), seen, names, nn, depth + 1);
-  for (int j = 0; j < nd->na; j++)
-    for (int k2 = 0; k2 < nd->a[j].n; k2++)
-      rsc_mark_nested_defs(c, nt, nd->a[j].ids[k2], seen, names, nn, depth + 1);
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k2 = 0; k2 < _an; k2++)
+      rsc_mark_nested_defs(c, nt, _ids[k2], seen, names, nn, depth + 1);
+  }
 }
 
 static int rsc_shadowed(char **names, int nn, const char *nm) {
@@ -19332,10 +19363,11 @@ static int fwd_subtree_yields(const NodeTable *nt, int id) {
     const char *nm = nt_str(nt, id, "name");
     if (nm && sp_streq(nm, "block_given?")) return 1;
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) if (fwd_subtree_yields(nt, nt_ref_at(nt, id, j))) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) if (fwd_subtree_yields(nt, nd->a[j].ids[k])) return 1;
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k = 0; k < _an; k++) if (fwd_subtree_yields(nt, _ids[k])) return 1;
+  }
   return 0;
 }
 static int fwd_subtree_uses_yield_or_block(const NodeTable *nt, int def) {
@@ -21463,10 +21495,11 @@ static int owned_next_walk(NodeTable *nt, int id, int depth, int retype) {
       k == NK_LambdaNode || k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode) return 0;
   int found = 0;
   if (k == NK_NextNode) { if (retype) nt_node_set_type(nt, id, "ReturnNode"); found = 1; }
-  const SpNode *nd = &nt->nodes[id];
   for (int i = 0, _nr = nt_num_refs(nt, id); i < _nr; i++) found |= owned_next_walk(nt, nt_ref_at(nt, id, i), depth + 1, retype);
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++) found |= owned_next_walk(nt, nd->a[i].ids[j], depth + 1, retype);
+  for (int i = 0, _na = nt_num_arrs(nt, id); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, i, &_an);
+    for (int j = 0; j < _an; j++) found |= owned_next_walk(nt, _ids[j], depth + 1, retype);
+  }
   return found;
 }
 
@@ -22471,22 +22504,24 @@ static int cdef_same(const NodeTable *nt, int a, int b) {
   if (a < 0 || b < 0) return a == b;
   const SpNode *x = &nt->nodes[a], *y = &nt->nodes[b];
   int nra = nt_num_refs(nt, a), nrb = nt_num_refs(nt, b);
+  int naa = nt_num_arrs(nt, a), nab = nt_num_arrs(nt, b);
   if (nt_kind(nt, a) != nt_kind(nt, b) || x->ns != y->ns || x->ni != y->ni || x->posmask != y->posmask || nra != nrb ||
-      x->na != y->na || x->name_sym != y->name_sym || x->cflags != y->cflags || x->cmask != y->cmask ||
+      naa != nab || x->name_sym != y->name_sym || x->cflags != y->cflags || x->cmask != y->cmask ||
       x->himask != y->himask ||
       ((x->himask & NT_HI_DECL) && x->decl != y->decl) ||
       ((x->himask & NT_HI_DEPTH) && x->depth != y->depth) ||
-      ((x->himask & (NT_HI_VALUE | NT_HI_FLAGS)) && x->hval != y->hval) ||
-      (x->content ? !y->content || strcmp(x->content, y->content) : y->content != NULL)) return 0;
+      ((x->himask & (NT_HI_VALUE | NT_HI_FLAGS)) && x->hval != y->hval)) return 0;
   for (int j = 0; j < x->ns; j++)
     if (strcmp(x->s[j].key, y->s[j].key) || x->s[j].val_len != y->s[j].val_len ||
         memcmp(x->s[j].val, y->s[j].val, x->s[j].val_len)) return 0;
   for (int j = 0; j < x->ni; j++)
     if (strcmp(x->i[j].key, y->i[j].key) || (strncmp(x->i[j].key, "node_", 5) && x->i[j].val != y->i[j].val)) return 0;
   for (int j = 0; j < nra; j++) if (strcmp(nt_ref_key_at(nt, a, j), nt_ref_key_at(nt, b, j)) || !cdef_same(nt, nt_ref_at(nt, a, j), nt_ref_at(nt, b, j))) return 0;
-  for (int j = 0; j < x->na; j++) {
-    if (x->a[j].n != y->a[j].n) return 0;
-    for (int k = 0; k < x->a[j].n; k++) if (!cdef_same(nt, x->a[j].ids[k], y->a[j].ids[k])) return 0;
+  for (int j = 0; j < naa; j++) {
+    int xn = 0, yn = 0;
+    const int *xa = nt_arr_at(nt, a, j, &xn), *ya = nt_arr_at(nt, b, j, &yn);
+    if (xn != yn) return 0;
+    for (int k = 0; k < xn; k++) if (!cdef_same(nt, xa[k], ya[k])) return 0;
   }
   return 1;
 }
@@ -23883,10 +23918,11 @@ static void body_vis_walk(const NodeTable *nt, int n, const char *m, int before,
     }
     return;
   }
-  const SpNode *nd = &nt->nodes[n];
   for (int j = 0, _nr = nt_num_refs(nt, n); j < _nr; j++) body_vis_walk(nt, nt_ref_at(nt, n, j), m, before, st);
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) body_vis_walk(nt, nd->a[j].ids[q], m, before, st);
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+    for (int q = 0; q < _an; q++) body_vis_walk(nt, _ids[q], m, before, st);
+  }
 }
 
 /* does a builtin value that an Enumerable method is copied for (an Array, a
@@ -24471,10 +24507,11 @@ static int own_enum_generic(NodeTable *nt, BiRoots *br, int def, const char *cls
 static void bi_mark_subtree(const NodeTable *nt, int id, unsigned char *mark, int n) {
   if (id < 0 || id >= n || mark[id]) return;
   mark[id] = 1;
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) bi_mark_subtree(nt, nt_ref_at(nt, id, j), mark, n);
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) bi_mark_subtree(nt, nd->a[j].ids[k], mark, n);
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k = 0; k < _an; k++) bi_mark_subtree(nt, _ids[k], mark, n);
+  }
 }
 
 static void bi_flag_calls(NodeTable *nt, int id) {
@@ -24562,7 +24599,7 @@ static int enum_site_has_bdef(const EnumSiteCtx *x, int bi) {
 static long long enum_site_gdef_int(const EnumSiteCtx *x, int bi, const char *key) {
   return x->from_keep ? nt_int(g_enum_keep, g_enum_keep_g[bi], key, 0) : nt_int(x->nt, x->gdef[bi], key, 0);
 }
-static int enum_site_gdef_flag(const EnumSiteCtx *x, int bi, unsigned flag) {
+static int enum_site_gdef_flag(const EnumSiteCtx *x, int bi, uint64_t flag) {
   return x->from_keep ? nt_pass_flag(g_enum_keep, g_enum_keep_g[bi], flag) : nt_pass_flag(x->nt, x->gdef[bi], flag);
 }
 /* a fresh copy, in the program's table, of the kept generic (own: the builtins/ one a reopening replaced) */
@@ -25581,10 +25618,11 @@ int fold_static_is_a(Compiler *c) {
 static void mark_subtree_ids(const NodeTable *nt, int id, unsigned char *mark) {
   if (id < 0 || id >= nt->count || mark[id]) return;
   mark[id] = 1;
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) mark_subtree_ids(nt, nt_ref_at(nt, id, j), mark);
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) mark_subtree_ids(nt, nd->a[j].ids[k], mark);
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k = 0; k < _an; k++) mark_subtree_ids(nt, _ids[k], mark);
+  }
 }
 
 /* An optional/keyword parameter's default is hoisted to the CALL site (any
@@ -28996,10 +29034,11 @@ static void rd_subtree_calls(const NodeTable *nt, int id, int *bad, RdCalls *cal
       calls->ids[calls->n++] = id;
     }
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) rd_subtree_calls(nt, nt_ref_at(nt, id, j), bad, calls);
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) rd_subtree_calls(nt, nd->a[j].ids[k], bad, calls);
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k = 0; k < _an; k++) rd_subtree_calls(nt, _ids[k], bad, calls);
+  }
 }
 
 /* The parameter nodes of `def`, in the order Ruby binds them. */
@@ -30245,10 +30284,11 @@ static int block_values_in(const NodeTable *nt, int node, const char *bpn, int n
     if (n >= 0 && n != an) return -2;
     n = an;
   }
-  const SpNode *nd = &nt->nodes[node];
   for (int j = 0, _nr = nt_num_refs(nt, node); j < _nr; j++) n = block_values_in(nt, nt_ref_at(nt, node, j), bpn, n, calls, reads, sups);
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) n = block_values_in(nt, nd->a[j].ids[q], bpn, n, calls, reads, sups);
+  for (int j = 0, _na = nt_num_arrs(nt, node); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, node, j, &_an);
+    for (int q = 0; q < _an; q++) n = block_values_in(nt, _ids[q], bpn, n, calls, reads, sups);
+  }
   return n;
 }
 
@@ -31164,6 +31204,180 @@ int desugar_alias_method_string_names_at(Compiler *c, LowerCtx *lc, int id) {
   return changed;
 }
 
+/* `alias_method m, m`, the new name the old, both a read of one local: a library silences CRuby's "method redefined"
+   warning so (`silence_redefinition_of_method`), and of a method the class has itself it gives no method a definition
+   it did not have. With a name the run time gives, no pass could read it, and the call was refused. It becomes what
+   it does: the name as a Symbol where the class has the method itself. An inherited one (a module also finds
+   Object's, as CRuby's alias does) the alias would copy into the class, keeping its body when the ancestor's changes
+   later: that stays a refusal, deferred to the run. Else CRuby's NameError.
+     if method_defined?(m, false) || private_method_defined?(m, false)
+       m.to_sym
+     elsif method_defined?(m) || private_method_defined?(m) ||
+           (!(::Class === self) && (::Object.method_defined?(m) || ::Object.private_method_defined?(m)))
+       raise ::NotImplementedError, "spinel: alias_method of an inherited method by a name the run gives"
+     else
+       raise ::NameError.new("undefined method '#{m}' for #{::Class === self ? "class" : "module"} '#{self}'", m.to_sym)
+     end */
+static int sa_guarded_name(const char *n) {
+  return n && (sp_streq(n, "method_added") || sp_streq(n, "alias_method") ||
+               sp_streq(n, "method_defined?") || sp_streq(n, "private_method_defined?"));
+}
+/* (the name a define_method / define_singleton_method gives, as written or as the compiler runs it ahead of time,
+   `define_singleton_method("method_" + "added")`, in buf; NULL where neither knows it) */
+static const char *sa_define_name(const NodeTable *nt, int call, char *buf, size_t nb) {
+  const char *cn = nt_str(nt, call, "name");
+  if (!cn || !(sp_streq(cn, "define_method") || sp_streq(cn, "define_singleton_method"))) return NULL;
+  int ac = 0; const int *av = nt_call_args(nt, call, &ac);
+  if (ac < 1) return NULL;
+  const char *lit = an_literal_name(nt, av[0]);
+  if (lit) return lit;
+  CtEnv e; memset(&e, 0, sizeof e);
+  CtVal v;
+  const char *r = NULL;
+  if (ct_eval(nt, &e, av[0], &v) && v.k == CT_VALUE && (v.mv.k == MV_SYM || v.mv.k == MV_STR) && v.mv.s &&
+      strlen(v.mv.s) == v.mv.slen && v.mv.slen < nb) {
+    memcpy(buf, v.mv.s, v.mv.slen + 1);
+    r = buf;
+  }
+  ct_env_free(&e);
+  return r;
+}
+static int alias_self_local_arg(const NodeTable *nt, int id) {
+  if (nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "block") >= 0) return -1;
+  int r = nt_ref(nt, id, "receiver");
+  if (r >= 0 && nt_kind(nt, r) != NK_SelfNode) return -1;
+  const char *nm = nt_str(nt, id, "name");
+  if (!nm || !sp_streq(nm, "alias_method")) return -1;
+  int ac = 0; const int *av = nt_call_args(nt, id, &ac);
+  if (ac != 2 || nt_kind(nt, av[0]) != NK_LocalVariableReadNode || nt_kind(nt, av[1]) != NK_LocalVariableReadNode) return -1;
+  const char *a = nt_str(nt, av[0], "name"), *b = nt_str(nt, av[1], "name");
+  if (!a || !b || !sp_streq(a, b) || nt_int(nt, av[0], "depth", 0) != nt_int(nt, av[1], "depth", 0)) return -1;
+  /* (not where the program may define a method the lowering would stand in for or call: the class's method_added
+     hook, which an alias runs (CRuby's for this one too), its own alias_method, the predicates the check asks, or
+     the raise it ends in. By a def, or by a name, `define_method(:method_added)` / `define_method("method_added")`,
+     one the compiler runs ahead of time included. A raise only so: a Symbol :raise names it often elsewhere) */
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    const char *dn = nt_str(nt, d, "name");
+    if (sa_guarded_name(dn) || (dn && sp_streq(dn, "raise"))) return -1;
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    char buf[64];
+    const char *dn = sa_define_name(nt, k, buf, sizeof buf);
+    if (sa_guarded_name(dn) || (dn && sp_streq(dn, "raise"))) return -1;
+  }
+  NT_FOREACH_KIND(nt, NK_SymbolNode, s)
+    if (sa_guarded_name(nt_str(nt, s, "value"))) return -1;
+  NT_FOREACH_KIND(nt, NK_StringNode, t)
+    if (sa_guarded_name(nt_str(nt, t, "content"))) return -1;
+  return av[0];
+}
+int desugar_alias_method_self_left(Compiler *c, LowerCtx *lc, int id) {
+  return alias_self_local_arg(c->nt, id) >= 0;
+}
+/* (a call `recv.name(args)` shaped like node like; recv -1 for none) */
+static int sa_call(NodeTable *nt, int like, int recv, const char *name, const int *args, int n) {
+  int cn = fwd_new_node_like(nt, like, "CallNode");
+  nt_node_set_str(nt, cn, "name", name);
+  if (recv >= 0) nt_node_set_ref(nt, cn, "receiver", recv);
+  if (n > 0) {
+    int an = fwd_new_node_like(nt, like, "ArgumentsNode");
+    nt_node_set_arr(nt, an, "arguments", args, n);
+    nt_node_set_ref(nt, cn, "arguments", an);
+  }
+  return cn;
+}
+/* (`::Name`: a lexical constant of the name does not stand in for the core one) */
+static int sa_const(NodeTable *nt, int like, const char *name) {
+  int k = fwd_new_node_like(nt, like, "ConstantPathNode");
+  nt_node_set_ref(nt, k, "parent", -1);
+  nt_node_set_str(nt, k, "name", name);
+  return k;
+}
+static int sa_read(NodeTable *nt, int like, const char *name, int depth) {
+  int r = fwd_new_node_like(nt, like, "LocalVariableReadNode");
+  nt_node_set_str(nt, r, "name", name);
+  nt_node_set_int(nt, r, "depth", depth);
+  return r;
+}
+static int sa_or(NodeTable *nt, int like, int l, int r) {
+  int o = fwd_new_node_like(nt, like, "OrNode");
+  nt_node_set_ref(nt, o, "left", l); nt_node_set_ref(nt, o, "right", r);
+  return o;
+}
+static int sa_stmts(NodeTable *nt, int like, int s) {
+  int st = fwd_new_node_like(nt, like, "StatementsNode");
+  nt_node_set_arr(nt, st, "body", &s, 1);
+  return st;
+}
+static int sa_embed(NodeTable *nt, int like, int e) {
+  int es = fwd_new_node_like(nt, like, "EmbeddedStatementsNode");
+  nt_node_set_ref(nt, es, "statements", sa_stmts(nt, like, e));
+  return es;
+}
+/* (`::Class === self`: not the class's own is_a?) */
+static int sa_is_class(NodeTable *nt, int like) {
+  int self = fwd_new_node_like(nt, like, "SelfNode");
+  return sa_call(nt, like, sa_const(nt, like, "Class"), "===", &self, 1);
+}
+/* (`recv.method_defined?(m) || recv.private_method_defined?(m)`, with `false` for the class's own methods alone) */
+static int sa_defined(NodeTable *nt, int like, int recv, const char *nm, int depth, int own) {
+  int a[2] = { sa_read(nt, like, nm, depth), own ? fwd_new_node_like(nt, like, "FalseNode") : -1 };
+  int b[2] = { sa_read(nt, like, nm, depth), own ? fwd_new_node_like(nt, like, "FalseNode") : -1 };
+  return sa_or(nt, like, sa_call(nt, like, recv, "method_defined?", a, own ? 2 : 1),
+               sa_call(nt, like, recv >= 0 ? sa_const(nt, like, "Object") : -1, "private_method_defined?", b, own ? 2 : 1));
+}
+static int sa_if(NodeTable *nt, int like, int pred, int then, int els) {
+  int i = fwd_new_node_like(nt, like, "IfNode");
+  nt_node_set_ref(nt, i, "predicate", pred);
+  nt_node_set_ref(nt, i, "statements", sa_stmts(nt, like, then));
+  int e = fwd_new_node_like(nt, like, "ElseNode");
+  nt_node_set_ref(nt, e, "statements", sa_stmts(nt, like, els));
+  nt_node_set_ref(nt, i, "subsequent", e);
+  return i;
+}
+int desugar_alias_method_self_at(Compiler *c, LowerCtx *lc, int id) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int a0 = alias_self_local_arg(nt, id);
+  if (a0 < 0) return 0;
+  char *nm = sp_xstrdup(nt_str(nt, a0, "name"));
+  int depth = nt_int(nt, a0, "depth", 0);
+  /* the predicates: the class's own method, and one it finds */
+  int own = sa_defined(nt, id, -1, nm, depth, 1);
+  int notcls = sa_call(nt, id, sa_is_class(nt, id), "!", NULL, 0);
+  int obj = sa_defined(nt, id, sa_const(nt, id, "Object"), nm, depth, 0);
+  int mod = fwd_new_node_like(nt, id, "AndNode");
+  nt_node_set_ref(nt, mod, "left", notcls); nt_node_set_ref(nt, mod, "right", obj);
+  int found = sa_or(nt, id, sa_defined(nt, id, -1, nm, depth, 0), mod);
+  /* the name, and the NameError */
+  int ok = sa_call(nt, id, sa_read(nt, id, nm, depth), "to_sym", NULL, 0);
+  int kind = fwd_new_node_like(nt, id, "IfNode");
+  nt_node_set_ref(nt, kind, "predicate", sa_is_class(nt, id));
+  nt_node_set_ref(nt, kind, "statements", sa_stmts(nt, id, nt_new_frozen_str_like(nt, id, "class")));
+  int kel = fwd_new_node_like(nt, id, "ElseNode");
+  nt_node_set_ref(nt, kel, "statements", sa_stmts(nt, id, nt_new_frozen_str_like(nt, id, "module")));
+  nt_node_set_ref(nt, kind, "subsequent", kel);
+  int msg = fwd_new_node_like(nt, id, "InterpolatedStringNode");
+  int parts[7] = { nt_new_frozen_str_like(nt, id, "undefined method '"), sa_embed(nt, id, sa_read(nt, id, nm, depth)),
+                   nt_new_frozen_str_like(nt, id, "' for "), sa_embed(nt, id, kind), nt_new_frozen_str_like(nt, id, " '"),
+                   sa_embed(nt, id, fwd_new_node_like(nt, id, "SelfNode")), nt_new_frozen_str_like(nt, id, "'") };
+  nt_node_set_arr(nt, msg, "parts", parts, 7);
+  int nargs[2] = { msg, sa_call(nt, id, sa_read(nt, id, nm, depth), "to_sym", NULL, 0) };
+  int exc = sa_call(nt, id, sa_const(nt, id, "NameError"), "new", nargs, 2);
+  int rz = sa_call(nt, id, -1, "raise", &exc, 1);
+  int nargs2[2] = { sa_const(nt, id, "NotImplementedError"),
+                    nt_new_frozen_str_like(nt, id, "spinel: alias_method of an inherited method by a name the run gives") };
+  int ni = sa_call(nt, id, -1, "raise", nargs2, 2);
+  int el = fwd_new_node_like(nt, id, "ElseNode");
+  nt_node_set_ref(nt, el, "statements", sa_stmts(nt, id, sa_if(nt, id, found, ni, rz)));
+  /* the call becomes the conditional, in place */
+  nt_node_reset_keep_loc(nt, id, "IfNode");
+  nt_node_set_ref(nt, id, "predicate", own);
+  nt_node_set_ref(nt, id, "statements", sa_stmts(nt, id, ok));
+  nt_node_set_ref(nt, id, "subsequent", el);
+  free(nm);
+  return 1;
+}
+
 /* A receiverless `alias_method :new, :old` whose value is used */
 static int alias_value_call(const NodeTable *nt, int id) {
   if (id < 0 || nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "receiver") >= 0 ||
@@ -31704,10 +31918,11 @@ static int ext_body_uses_block(const NodeTable *nt, int id) {
     const char *nm = nt_str(nt, id, "name");
     if (nm && sp_streq(nm, "block_given?")) return 1;
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) if (ext_body_uses_block(nt, nt_ref_at(nt, id, j))) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int k = 0; k < nd->a[j].n; k++) if (ext_body_uses_block(nt, nd->a[j].ids[k])) return 1;
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k = 0; k < _an; k++) if (ext_body_uses_block(nt, _ids[k])) return 1;
+  }
   return 0;
 }
 /* One forwarder: a def of nfixed parameters (then one for the rest, then
@@ -39903,6 +40118,33 @@ static int rbself_body_defs_list(NodeTable *nt, const int *list, int nlist, cons
   return nd;
 }
 
+/* rbself_body_defs_list over a list sorted by name (RbselfByName, each name's entries in the list's order): the
+   defs of the bodies named cn, found by a search of the name rather than a walk of the list */
+typedef struct { const char *name; int i; } RbselfByName;
+static int rbself_by_name_cmp(const void *a, const void *b) {
+  const RbselfByName *x = a, *y = b;
+  int r = !x->name ? (y->name ? -1 : 0) : !y->name ? 1 : strcmp(x->name, y->name);
+  return r ? r : (x->i > y->i) - (x->i < y->i);
+}
+static int rbself_defs_by_name(NodeTable *nt, const int *list, const RbselfByName *byn, int n, const char *cn,
+                               char **defs, int cap) {
+  int lo = 0, hi = n;
+  while (lo < hi) {   /* (the first entry not below cn) */
+    int mid = (lo + hi) / 2;
+    if (!byn[mid].name || strcmp(byn[mid].name, cn) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  int nd = 0;
+  for (int k = lo; k < n && byn[k].name && sp_streq(byn[k].name, cn); k++) {
+    int b2 = class_def_body(nt, list[byn[k].i]);
+    int bn2 = 0; const int *bs2 = b2 >= 0 ? nt_arr(nt, b2, "body", &bn2) : NULL;
+    for (int q = 0; q < bn2 && nd < cap; q++)
+      if (nt_kind(nt, bs2[q]) == NK_DefNode && nt_str(nt, bs2[q], "name"))
+        defs[nd++] = (char *)nt_str(nt, bs2[q], "name");
+  }
+  return nd;
+}
+
 /* The builtin class module `mod` is mixed into, from pre-collected
    include/prepend/extend calls `mix[0..nmix)` and direct body-statement owner
    map `stmt_cls[0..n0)`. NULL if mixed into multiple classes, a non-builtin,
@@ -40210,26 +40452,46 @@ int desugar_builtin_reopen_const_reads(Compiler *c) {
   int tn = 0, *tfile = NULL, *tb = prog_top_seq(c, &tn, &tfile);
   ANameHash top = { 0 };
   for (int i = 0; i < tn; i++) brc_top_writes(c, nt, tb[i], &top);
+  /* per builtin name, found at its first header: the constants any body of it may write (u) and its ancestors'
+     (a rewrite adds reads alone, so neither changes), and the ones the bodies of its headers done so far wrote
+     (acc: a header's body changes only while it is done, so each header reads the earlier bodies' writes as they
+     were left) */
+  struct BrcBy { const char *cn; BrcNames acc, u; BrcAnc anc[8]; int nanc; } *by = NULL;
+  int nby = 0, cby = 0;
   for (int i = 0; i < tn; i++) {
     const char *cn = brc_builtin_header(c, nt, tb[i]);
     if (!cn) continue;
-    BrcNames w = { NULL, 0, 0 }, u = { NULL, 0, 0 };
+    int bi = 0;
+    while (bi < nby && !sp_streq(by[bi].cn, cn)) bi++;
+    if (bi == nby) {
+      SP_VEC_ENSURE(by, cby, nby + 1, 8);
+      memset(&by[nby], 0, sizeof by[nby]);
+      by[nby].cn = cn;
+      brc_builtin_writes(c, nt, tb, tn, cn, -1, NULL, &by[nby].u);
+      brc_ancestors(c, nt, tb, tn, cn, by[nby].anc, &by[nby].nanc);
+      nby++;
+    }
+    struct BrcBy *x = &by[bi];
+    BrcNames w = { NULL, 0, 0 };
     /* the constants earlier bodies of the builtin wrote, and those any
        body of it may write (u) */
-    brc_builtin_writes(c, nt, tb, tn, cn, i, &w, &u);
-    BrcAnc anc[8]; int nanc = 0;
-    brc_ancestors(c, nt, tb, tn, cn, anc, &nanc);
+    for (int k = 0; k < x->acc.n; k++) sp_namelist_push(&w, x->acc.v[k], 16);
     int b = class_def_body(nt, tb[i]), bn = 0;
     const int *bs = b >= 0 ? nt_arr(nt, b, "body", &bn) : NULL;
     for (int q = 0; q < bn; q++) {
       int st = bs[q];
-      brc_body_defs(nt, st, cn, &w, &u, &top, anc, nanc, &changed);
+      brc_body_defs(nt, st, cn, &w, &x->u, &top, x->anc, x->nanc, &changed);
       brc_add(&w, brc_stmt_writes(nt, st, cn));
       bs = nt_arr(nt, b, "body", &bn);   /* (nodes added: the list may move) */
     }
-    free(w.v); free(u.v);
-    for (int a = 0; a < nanc; a++) free(anc[a].u.v);
+    for (int q = 0; q < bn; q++) brc_add(&x->acc, brc_stmt_writes(nt, bs[q], cn));
+    free(w.v);
   }
+  for (int bi = 0; bi < nby; bi++) {
+    free(by[bi].acc.v); free(by[bi].u.v);
+    for (int a = 0; a < by[bi].nanc; a++) free(by[bi].anc[a].u.v);
+  }
+  free(by);
   anh_free(&top); free(tb); free(tfile);
   if (changed) comp_grow_node_arrays(c);
   return changed;
@@ -40342,6 +40604,10 @@ int desugar_builtin_qualified_const_reads(Compiler *c) {
    builtin method of the class and no method the class's bodies define, are
    the builtin value's own (`self.split`). Also handles statements spliced
    into the reopening later by the walk. */
+static int rbself_id_cmp(const void *a, const void *b) {
+  int x = *(const int *)a, y = *(const int *)b;
+  return (x > y) - (x < y);
+}
 int desugar_builtin_reopen_self_calls_at(Compiler *c, LowerCtx *lc, int id) {
   NodeTable *nt = (NodeTable *)c->nt;
   int owner = lc->owner;
@@ -40349,8 +40615,27 @@ int desugar_builtin_reopen_self_calls_at(Compiler *c, LowerCtx *lc, int id) {
   const char *cn = class_def_key(c, owner);
   if (!cn || !rbself_builtin(cn)) return 0;
   char *defs[512]; int nd = 0, n0 = nt->count, changed = 0;
-  for (int m2 = 0; m2 < n0; m2++) {
-    if (!class_def_is_class(nt, m2)) continue;
+  /* (the names the bodies define are kept while the table holds: the lowering asks them for each statement of
+     each reopening, and most statements change nothing) */
+  static struct { const Compiler *c; const NodeTable *nt; char cn[128]; int count; unsigned version; unsigned long edits; char *defs[512]; int nd; } memo;
+  if (memo.c == c && memo.nt == nt && sp_streq(memo.cn, cn) && memo.count == nt->count && memo.version == nt->version &&
+      memo.edits == nt->edits) {
+    rbself_defs(nt, id, memo.defs, memo.nd, &changed, rbself_kind(cn));
+    if (changed) comp_grow_node_arrays(c);
+    return changed;
+  }
+  /* (the class definitions, in the table's order: the kinds a class's definition can be, class_def_kinds) */
+  int *cds = NULL, ncd = 0, ccd = 0, ndk = 0;
+  const NodeKind *dk = class_def_kinds(&ndk);
+  for (int dh = 0; dh < ndk; dh++)
+    NT_FOREACH_KIND(nt, dk[dh], d) {
+      if (d >= n0 || !class_def_is_class(nt, d)) continue;
+      SP_VEC_ENSURE(cds, ccd, ncd + 1, 32);
+      cds[ncd++] = d;
+    }
+  if (ncd > 1) qsort(cds, (size_t)ncd, sizeof *cds, rbself_id_cmp);
+  for (int ci = 0; ci < ncd; ci++) {
+    int m2 = cds[ci];
     const char *cn2 = class_def_key(c, m2);
     if (!cn2 || !sp_streq(cn2, cn)) continue;
     int b2 = class_def_body(nt, m2);
@@ -40359,6 +40644,12 @@ int desugar_builtin_reopen_self_calls_at(Compiler *c, LowerCtx *lc, int id) {
       if (nt_kind(nt, bs2[q]) == NK_DefNode && nt_str(nt, bs2[q], "name"))
         defs[nd++] = (char *)nt_str(nt, bs2[q], "name");
   }
+  free(cds);
+  memo.c = c; memo.nt = nt; memo.count = nt->count; memo.version = nt->version; memo.edits = nt->edits;
+  memo.nd = nd;
+  if (strlen(cn) < sizeof memo.cn) strcpy(memo.cn, cn);
+  else memo.c = NULL;
+  memcpy(memo.defs, defs, sizeof(char *) * (size_t)nd);
   rbself_defs(nt, id, defs, nd, &changed, rbself_kind(cn));
   if (changed) comp_grow_node_arrays(c);
   return changed;
@@ -40399,18 +40690,35 @@ int desugar_builtin_reopen_self_calls(Compiler *c) {
       /* a module mixed into one builtin class alone: its methods' bare calls are
          the builtin value's, as a reopening's are (`module M; def shout = upcase
          + "!"; end; String.include(M)`) */
+      /* (the modules by name, each name's in the list's order, and each host's defs once: a rewrite of a
+         module's calls changes no def of a body, so every module of a name and every module of a host reads
+         the same names) */
+      RbselfByName *byn = sp_xmalloc(sizeof *byn * (size_t)nmods);
+      for (int mi = 0; mi < nmods; mi++) { byn[mi].name = class_def_name(nt, mods[mi]); byn[mi].i = mi; }
+      qsort(byn, (size_t)nmods, sizeof *byn, rbself_by_name_cmp);
+      struct { const char *host; char *defs[512]; int nd; } *hc = NULL;
+      int nhc = 0, chc = 0;
       for (int mi = 0; mi < nmods; mi++) {
         int m = mods[mi];
         const char *mn = class_def_bare_key(c, m);
         const char *host = mn ? rbself_module_host_indexed(c, nt, mix, nmix, stmt_cls, n0, mn) : NULL;
         if (!host) continue;
-        char *defs[512], *hdefs[512];
-        int nd = rbself_body_defs_list(nt, mods, nmods, mn, defs, 0, 512);
-        g_rbself_host_nd = rbself_body_defs_list(nt, clss, nclss, host, hdefs, 0, 512);
-        g_rbself_host_defs = hdefs;
+        char *defs[512];
+        int nd = rbself_defs_by_name(nt, mods, byn, nmods, mn, defs, 512);
+        int h = 0;
+        while (h < nhc && !sp_streq(hc[h].host, host)) h++;
+        if (h == nhc) {
+          SP_VEC_ENSURE(hc, chc, nhc + 1, 4);
+          hc[nhc].host = host;
+          hc[nhc].nd = rbself_body_defs_list(nt, clss, nclss, host, hc[nhc].defs, 0, 512);
+          nhc++;
+        }
+        g_rbself_host_nd = hc[h].nd;
+        g_rbself_host_defs = hc[h].defs;
         rbself_defs(nt, class_def_body(nt, m), defs, nd, &changed, rbself_kind(host));
         g_rbself_host_defs = NULL; g_rbself_host_nd = 0;
       }
+      free(hc); free(byn);
     }
     free(stmt_cls);
     free(mix);
@@ -41073,6 +41381,27 @@ static int civ_target_body(NodeTable *nt, const char *cn) {
   }
   return found;
 }
+/* Does a module body's statement list hold a mixin hook the loop of desugar_const_ivar_access's modules reads:
+   `def self.included` and kin, or such a def in `class << self`? */
+static int civ_mixin_hook_name(const char *dn);
+static int civ_body_has_hook(const NodeTable *nt, const int *bb, int bn) {
+  for (int j = 0; j < bn; j++) {
+    int item = bb[j], sn = 0;
+    const int *sv = NULL;
+    if (nt_kind(nt, item) == NK_SingletonClassNode && nt_kind(nt, nt_ref(nt, item, "expression")) == NK_SelfNode) {
+      int sb = nt_ref(nt, item, "body");
+      sv = sb >= 0 && nt_kind(nt, sb) == NK_StatementsNode ? nt_arr(nt, sb, "body", &sn) : NULL;
+    }
+    for (int k = -1; k < sn; k++) {
+      int d = k < 0 ? item : sv[k];
+      if (nt_kind(nt, d) != NK_DefNode) continue;
+      int dr = nt_ref(nt, d, "receiver");
+      if (k < 0 ? (dr < 0 || nt_kind(nt, dr) != NK_SelfNode) : dr >= 0) continue;
+      if (civ_mixin_hook_name(nt_str(nt, d, "name"))) return 1;
+    }
+  }
+  return 0;
+}
 /* how many distinct classes or modules of the program have the plain name
    cn: the nodes that open a frame under it, told apart by their own keys
    (ee_own_key: a reopening has its first opening's) */
@@ -41539,8 +41868,10 @@ int desugar_const_ivar_access(Compiler *c) {
   NT_FOREACH_KIND(nt, NK_ModuleNode, mod) {
     if (mod >= n0) continue;
     const char *mn = class_def_bare_name(nt, mod);
-    int m = mn ? civ_target_body(nt, mn) : -1, body = class_def_body(nt, mod), bn = 0;
+    int body = class_def_body(nt, mod), bn = 0;
     const int *bb = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
+    /* (the class of the name only for a module the loops below can act on: a scan of the definitions each) */
+    int m = mn && (nxh || civ_body_has_hook(nt, bb, bn)) ? civ_target_body(nt, mn) : -1;
     for (int j = 0; m >= 0 && nxh && j < bn; j++) {
       int item = bb[j], ac = 0;
       if (nt_kind(nt, item) != NK_CallNode || nt_ref(nt, item, "receiver") >= 0 || !is_extend_name(nt_str(nt, item, "name"))) continue;
@@ -42722,16 +43053,17 @@ static int mo_default_class_const(Compiler *c, int v, const char *cn) {
   if (v < 0) return -1;
   if (nt_kind(nt, v) == NK_ConstantReadNode && nt_str(nt, v, "name") &&
       mo_class_own_const(c, cn, nt_str(nt, v, "name"), 0)) return v;
-  const SpNode *nd = &nt->nodes[v];
   for (int j = 0, _nr = nt_num_refs(nt, v); j < _nr; j++) {
     int r = mo_default_class_const(c, nt_ref_at(nt, v, j), cn);
     if (r >= 0) return r;
   }
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) {
-      int r = mo_default_class_const(c, nd->a[j].ids[q], cn);
+  for (int j = 0, _na = nt_num_arrs(nt, v); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, v, j, &_an);
+    for (int q = 0; q < _an; q++) {
+      int r = mo_default_class_const(c, _ids[q], cn);
       if (r >= 0) return r;
     }
+  }
   return -1;
 }
 /* The fold keeps Object's parameter list, so an override's own default
@@ -42919,10 +43251,11 @@ static void pdl_collect_writes(const NodeTable *nt, int id, const char **out, in
     for (int i = 0; nm && i < *n; i++) if (sp_streq(out[i], nm)) { dup = 1; break; }
     if (nm && !dup) out[(*n)++] = nm;
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) pdl_collect_writes(nt, nt_ref_at(nt, id, j), out, cap, n);
-  for (int j = 0; j < nd->na; j++)
-    for (int k2 = 0; k2 < nd->a[j].n; k2++) pdl_collect_writes(nt, nd->a[j].ids[k2], out, cap, n);
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k2 = 0; k2 < _an; k2++) pdl_collect_writes(nt, _ids[k2], out, cap, n);
+  }
 }
 static int pdl_body_reads(const NodeTable *nt, int id, const char **names, int n) {
   if (id < 0) return 0;
@@ -42933,10 +43266,11 @@ static int pdl_body_reads(const NodeTable *nt, int id, const char **names, int n
     const char *nm = nt_str(nt, id, "name");
     for (int i = 0; nm && i < n; i++) if (sp_streq(names[i], nm)) return 1;
   }
-  const SpNode *nd = &nt->nodes[id];
   for (int j = 0, _nr = nt_num_refs(nt, id); j < _nr; j++) if (pdl_body_reads(nt, nt_ref_at(nt, id, j), names, n)) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int k2 = 0; k2 < nd->a[j].n; k2++) if (pdl_body_reads(nt, nd->a[j].ids[k2], names, n)) return 1;
+  for (int j = 0, _na = nt_num_arrs(nt, id); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, id, j, &_an);
+    for (int k2 = 0; k2 < _an; k2++) if (pdl_body_reads(nt, _ids[k2], names, n)) return 1;
+  }
   return 0;
 }
 int desugar_param_default_assigns_local_at(Compiler *c, LowerCtx *lc, int id) {
@@ -45163,10 +45497,11 @@ static void dum_vis_collect(const NodeTable *nt, int n, DumCollect *dc) {
   if (k == NK_LambdaNode || (k == NK_BlockNode && elab_point_of(dc->c, n).region < 0)) {
     int sv_sect = dc->sect, sv_smay = dc->sect_may, sv_bmay = dc->body_may;
     dc->body_may = 1;
-    const SpNode *nd = &nt->nodes[n];
     for (int j = 0, _nr = nt_num_refs(nt, n); j < _nr; j++) dum_vis_collect(nt, nt_ref_at(nt, n, j), dc);
-    for (int j = 0; j < nd->na; j++)
-      for (int q = 0; q < nd->a[j].n; q++) dum_vis_collect(nt, nd->a[j].ids[q], dc);
+    for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+      int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+      for (int q = 0; q < _an; q++) dum_vis_collect(nt, _ids[q], dc);
+    }
     dc->sect = sv_sect; dc->sect_may = sv_smay; dc->body_may = sv_bmay;
     return;
   }
@@ -45285,10 +45620,11 @@ static void dum_vis_collect(const NodeTable *nt, int n, DumCollect *dc) {
     }
     return;
   }
-  const SpNode *nd = &nt->nodes[n];
   for (int j = 0, _nr = nt_num_refs(nt, n); j < _nr; j++) dum_vis_collect(nt, nt_ref_at(nt, n, j), dc);
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) dum_vis_collect(nt, nd->a[j].ids[q], dc);
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+    for (int q = 0; q < _an; q++) dum_vis_collect(nt, _ids[q], dc);
+  }
 }
 
 enum {
@@ -46080,12 +46416,13 @@ static int sce_node_has_vis(const NodeTable *t, int id) {
         return 1;
     }
   }
-  const SpNode *nd = &t->nodes[id];
   for (int j = 0, nr = nt_num_refs(t, id); j < nr; j++)
     if (sce_node_has_vis(t, nt_ref_at(t, id, j))) return 1;
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++)
-      if (sce_node_has_vis(t, nd->a[j].ids[q])) return 1;
+  for (int j = 0, na = nt_num_arrs(t, id); j < na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(t, id, j, &_an);
+    for (int q = 0; q < _an; q++)
+      if (sce_node_has_vis(t, _ids[q])) return 1;
+  }
   return 0;
 }
 /* The defs of a text's statements ss[0..sn), and of the class_eval texts
@@ -48241,11 +48578,11 @@ static int bsc_walk(NodeTable *nt, int n, const char *cn, int keep_bare) {
   int nr = nt_num_refs(nt, n); int refs[64]; if (nr > 64) nr = 64;
   for (int j = 0; j < nr; j++) refs[j] = nt_ref_at(nt, n, j);
   for (int j = 0; j < nr; j++) changed |= bsc_walk(nt, refs[j], cn, keep_bare);
-  for (int j = 0; j < nt->nodes[n].na; j++) {
-    int an = nt->nodes[n].a[j].n;
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int an = 0; const int *src = nt_arr_at(nt, n, j, &an);
     if (an <= 0) continue;  /* an empty array's ids may be NULL: memcpy from NULL is UB */
     int *ids = sp_xmalloc(sizeof(int) * (size_t)(an + 1));
-    memcpy(ids, nt->nodes[n].a[j].ids, sizeof(int) * (size_t)an);
+    memcpy(ids, src, sizeof(int) * (size_t)an);
     for (int q = 0; q < an; q++) changed |= bsc_walk(nt, ids[q], cn, keep_bare);
     free(ids);
   }
@@ -48348,11 +48685,11 @@ static int bib_walk(Compiler *c, int n, const char *cn) {
   int nr = nt_num_refs(nt, n); int refs[64]; if (nr > 64) nr = 64;
   for (int j = 0; j < nr; j++) refs[j] = nt_ref_at(nt, n, j);
   for (int j = 0; j < nr; j++) if (refs[j] != skip_blk) changed |= bib_walk(c, refs[j], cn);
-  for (int j = 0; j < nt->nodes[n].na; j++) {
-    int an = nt->nodes[n].a[j].n;
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int an = 0; const int *src = nt_arr_at(nt, n, j, &an);
     if (an <= 0) continue;
     int *ids = sp_xmalloc(sizeof(int) * (size_t)(an + 1));
-    memcpy(ids, nt->nodes[n].a[j].ids, sizeof(int) * (size_t)an);
+    memcpy(ids, src, sizeof(int) * (size_t)an);
     for (int q = 0; q < an; q++) changed |= bib_walk(c, ids[q], cn);
     free(ids);
   }
@@ -48377,10 +48714,11 @@ static void bsc_mark_toplevel(NodeTable *nt, int n, char *top) {
   NodeKind k = nt_kind(nt, n);
   if (k == NK_ClassNode) { top[n] = 1; return; }
   if (k == NK_ModuleNode || k == NK_SingletonClassNode || k == NK_DefNode) return;
-  const SpNode *nd = &nt->nodes[n];
   for (int j = 0, _nr = nt_num_refs(nt, n); j < _nr; j++) bsc_mark_toplevel(nt, nt_ref_at(nt, n, j), top);
-  for (int j = 0; j < nd->na; j++)
-    for (int q = 0; q < nd->a[j].n; q++) bsc_mark_toplevel(nt, nd->a[j].ids[q], top);
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, n, j, &_an);
+    for (int q = 0; q < _an; q++) bsc_mark_toplevel(nt, _ids[q], top);
+  }
 }
 int desugar_builtin_reopen_self_class(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -48450,10 +48788,11 @@ static int tsc_walk(NodeTable *nt, int n, const TscNames *t) {
   int nr = nt_num_refs(nt, n); int refs[64]; if (nr > 64) nr = 64;
   for (int j = 0; j < nr; j++) refs[j] = nt_ref_at(nt, n, j);
   for (int j = 0; j < nr; j++) changed |= tsc_walk(nt, refs[j], t);
-  for (int j = 0; j < nt->nodes[n].na; j++) {
-    int an = nt->nodes[n].a[j].n;
+  for (int j = 0, _na = nt_num_arrs(nt, n); j < _na; j++) {
+    int an = 0; const int *src = nt_arr_at(nt, n, j, &an);
+    if (an <= 0) continue;
     int *ids = sp_xmalloc(sizeof(int) * (size_t)(an + 1));
-    memcpy(ids, nt->nodes[n].a[j].ids, sizeof(int) * (size_t)an);
+    memcpy(ids, src, sizeof(int) * (size_t)an);
     for (int q = 0; q < an; q++) changed |= tsc_walk(nt, ids[q], t);
     free(ids);
   }
@@ -48695,23 +49034,44 @@ int desugar_builtin_reopen_self_cmethods(Compiler *c) {
   int changed = 0, n0 = nt->count;
   char *top = sp_xcalloc((size_t)(n0 > 0 ? n0 : 1), 1);
   for (int r = 0; r < nt_nroots(nt); r++) bsc_mark_toplevel(nt, nt_root(nt, r), top);   /* each file's tree */
-  for (int n = 0; n < n0; n++) {
-    if (nt_kind(nt, n) != NK_ClassNode || !top[n]) continue;
+  /* the top-level class headers, in the table's order, and per builtin name its reopenings' class methods, found
+     once (a rewrite changes no def of a reopening's body, so every header of the name reads the same names) and
+     whether a class of the program is its subclass */
+  int *hdr = NULL, nhdr = 0, chdr = 0;
+  NT_FOREACH_KIND(nt, NK_ClassNode, n) {
+    if (n >= n0 || !top[n]) continue;
+    SP_VEC_ENSURE(hdr, chdr, nhdr + 1, 32);
+    hdr[nhdr++] = n;
+  }
+  if (nhdr > 1) qsort(hdr, (size_t)nhdr, sizeof *hdr, rbself_id_cmp);
+  struct { const char *cn; int skip; BscmNames t; } *by = NULL;
+  int nby = 0, cby = 0;
+  for (int h = 0; h < nhdr; h++) {
+    int n = hdr[h];
     int cp = nt_ref(nt, n, "constant_path");
     const char *cn = cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode ? key_name(c, cp) : NULL;
-    if (!cn || !builtin_class_id(cn) || bscm_subclassed(nt, cn)) continue;
-    BscmNames t; memset(&t, 0, sizeof t);
-    t.cls = cn;
-    /* every reopening's class methods, before any is rewritten */
-    for (int m = 0; m < n0; m++) {
-      if (nt_kind(nt, m) != NK_ClassNode || !top[m]) continue;
-      int mp = nt_ref(nt, m, "constant_path");
-      if (mp >= 0 && nt_kind(nt, mp) == NK_ConstantReadNode && nt_str(nt, mp, "name") &&
-          sp_streq(nt_str(nt, mp, "name"), cn))
-        bscm_collect(nt, nt_ref(nt, m, "body"), 0, &t);
+    if (!cn || !builtin_class_id(cn)) continue;
+    int b = 0;
+    while (b < nby && !sp_streq(by[b].cn, cn)) b++;
+    if (b == nby) {
+      SP_VEC_ENSURE(by, cby, nby + 1, 8);
+      memset(&by[nby], 0, sizeof by[nby]);
+      by[nby].cn = cn;
+      by[nby].skip = bscm_subclassed(nt, cn);
+      by[nby].t.cls = cn;
+      /* every reopening's class methods, before any is rewritten */
+      for (int g = 0; !by[nby].skip && g < nhdr; g++) {
+        int m = hdr[g], mp = nt_ref(nt, m, "constant_path");
+        if (mp >= 0 && nt_kind(nt, mp) == NK_ConstantReadNode && nt_str(nt, mp, "name") &&
+            sp_streq(nt_str(nt, mp, "name"), cn))
+          bscm_collect(nt, nt_ref(nt, m, "body"), 0, &by[nby].t);
+      }
+      nby++;
     }
-    changed |= bscm_rewrite(nt, nt_ref(nt, n, "body"), 0, &t);
+    if (by[b].skip) continue;
+    changed |= bscm_rewrite(nt, nt_ref(nt, n, "body"), 0, &by[b].t);
   }
+  free(by); free(hdr);
   free(top);
   if (changed) comp_grow_node_arrays(c);
   return changed;
@@ -48944,7 +49304,6 @@ int prune_unnamed_methods(Compiler *c) {
         if (pum_arg_callback(v)) arg_cb = 1;
       }
     }
-    if (nd->content && !anh_has(&named, nd->content)) anh_add(&named, nd->content);
     /* the calls CRuby makes for a node that its text does not spell (a
        backtick literal's `, an interpolation's to_s, a when's ===,
        tools/implied_calls.yml) name their methods all the same */
