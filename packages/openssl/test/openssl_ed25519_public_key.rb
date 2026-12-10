@@ -26,6 +26,13 @@ begin
 rescue OpenSSL::PKey::PKeyError => e
   p [e.class, e.message]
 end
+[PUBLIC_DER, PRIVATE_PEM].each do |source|
+  begin
+    OpenSSL::PKey::RSA.new(source)
+  rescue OpenSSL::PKey::PKeyError => e
+    p [e.class, e.message]
+  end
+end
 begin
   public_key.verify("SHA256", SIGNATURE, "signing input")
 rescue OpenSSL::PKey::PKeyError => e

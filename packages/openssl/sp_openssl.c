@@ -2250,12 +2250,11 @@ const char *sp_ed25519_public(const char *seed) {
 #endif
 }
 
-sp_int sp_ed25519_verify(const char *seed, const char *signature, const char *data, sp_int digest) {
 #if defined(EVP_PKEY_ED25519)
-  sp_ssl_errbuf[0] = 0;
+/* Verify with key, which this frees: 1 when it verifies, 0 when it does not,
+   -1 with the reason in sp_ssl_errbuf when the key or digest is refused. */
+static sp_int sp_ed25519_verify_key(EVP_PKEY *key, const char *signature, const char *data, sp_int digest) {
   const EVP_MD *md = digest ? ((sp_verify_digest *)(intptr_t)digest)->md : NULL;
-  EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
-                                            (const unsigned char *)seed, sp_str_byte_len(seed));
   EVP_MD_CTX *ctx = EVP_MD_CTX_new();
   int result = -1;
   int initialized = key && ctx && EVP_DigestVerifyInit(ctx, NULL, md, NULL, key) == 1;
@@ -2282,51 +2281,29 @@ sp_int sp_ed25519_verify(const char *seed, const char *signature, const char *da
   ERR_clear_error();
   if (result < 0 && initialized) sp_ssl_note("Ed25519 verification failed");
   return result;
+}
+#endif
+
+sp_int sp_ed25519_verify(const char *seed, const char *signature, const char *data, sp_int digest) {
+  sp_ssl_errbuf[0] = 0;
+#if defined(EVP_PKEY_ED25519)
+  return sp_ed25519_verify_key(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
+                                                            (const unsigned char *)seed, sp_str_byte_len(seed)),
+                               signature, data, digest);
 #else
   sp_ssl_note("Ed25519 is unavailable in the linked OpenSSL");
   return -1;
 #endif
 }
 
-/* Ed25519 verification with the raw 32-byte public key, the half a JWK's x
-   or a SubjectPublicKeyInfo carries: 1 when it verifies, 0 when it does not,
-   -1 with the reason in sp_ssl_errbuf when the key or digest is refused. */
+/* The same with the raw 32-byte public key, the half a JWK's x or a
+   SubjectPublicKeyInfo carries. */
 sp_int sp_ed25519_verify_public(const char *public_key, const char *signature, const char *data, sp_int digest) {
-#if defined(EVP_PKEY_ED25519)
   sp_ssl_errbuf[0] = 0;
-  const EVP_MD *md = digest ? ((sp_verify_digest *)(intptr_t)digest)->md : NULL;
-  EVP_PKEY *key = sp_str_byte_len(public_key) == 32 ?
-    EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, (const unsigned char *)public_key, 32) : NULL;
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  int result = -1;
-  int initialized = key && ctx && EVP_DigestVerifyInit(ctx, NULL, md, NULL, key) == 1;
-  if (initialized)
-    result = EVP_DigestVerify(ctx, (const unsigned char *)signature, sp_str_byte_len(signature),
-                              (const unsigned char *)data, sp_str_byte_len(data));
-  else if (!key)
-    sp_ssl_note("Ed25519 public key must be 32 bytes");
-  else {
-    const char *reason, *detail = NULL;
-    int flags = 0;
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
-    unsigned long error = ERR_get_error_all(NULL, NULL, NULL, &detail, &flags);
-#else
-    unsigned long error = ERR_get_error_line_data(NULL, NULL, &detail, &flags);
-#endif
-    reason = ERR_reason_error_string(error);
-    snprintf(sp_ssl_errbuf, sizeof sp_ssl_errbuf, "EVP_DigestVerifyInit: %s%s%s%s",
-             reason ? reason : "verification failed",
-             detail && (flags & ERR_TXT_STRING) ? " (" : "",
-             detail && (flags & ERR_TXT_STRING) ? detail : "",
-             detail && (flags & ERR_TXT_STRING) ? ")" : "");
-  }
-  EVP_MD_CTX_free(ctx);
-  EVP_PKEY_free(key);
-  ERR_clear_error();
-  /* A malformed signature is an answer, not an error: CRuby's verify says
-     false for it. */
-  if (result < 0 && initialized) result = 0;
-  return result;
+#if defined(EVP_PKEY_ED25519)
+  return sp_ed25519_verify_key(EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
+                                                           (const unsigned char *)public_key, sp_str_byte_len(public_key)),
+                               signature, data, digest);
 #else
   sp_ssl_note("Ed25519 is unavailable in the linked OpenSSL");
   return -1;
