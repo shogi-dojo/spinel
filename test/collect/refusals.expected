@@ -152,6 +152,28 @@ spinel: test/reject/alias_rebinds_after_class_body_call.rb:8: `a` is called in t
 spinel: test/reject/alias_runtime_name_hook.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty7
 == test/reject/alias_runtime_name_hook.rb [promote] rc=1
 spinel: test/reject/alias_runtime_name_hook.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty7
+== test/reject/alias_runtime_name_hook_folded.rb [default] rc=1
+spinel: test/reject/alias_runtime_name_hook_folded.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
+== test/reject/alias_runtime_name_hook_folded.rb [promote] rc=1
+spinel: test/reject/alias_runtime_name_hook_folded.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
+== test/reject/alias_runtime_name_hook_string.rb [default] rc=1
+spinel: test/reject/alias_runtime_name_hook_string.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty7
+== test/reject/alias_runtime_name_hook_string.rb [promote] rc=1
+spinel: test/reject/alias_runtime_name_hook_string.rb:5: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty7
+== test/reject/alias_runtime_name_own_predicate.rb [default] rc=1
+spinel: test/reject/alias_runtime_name_own_predicate.rb:7: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
+== test/reject/alias_runtime_name_own_predicate.rb [promote] rc=1
+spinel: test/reject/alias_runtime_name_own_predicate.rb:7: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
+== test/reject/alias_runtime_name_own_raise.rb [default] rc=1
+spinel: test/reject/alias_runtime_name_own_raise.rb:8: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
+== test/reject/alias_runtime_name_own_raise.rb [promote] rc=1
+spinel: test/reject/alias_runtime_name_own_raise.rb:8: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty49
+spinel: 1 refusal, nothing written
 == test/reject/alias_runtime_name_seen.rb [default] rc=1
 spinel: test/reject/alias_runtime_name_seen.rb:4: unsupported call: node N (CallNode `alias_method`) recv=-/ty-1 argc=2 arg0ty7
 == test/reject/alias_runtime_name_seen.rb [promote] rc=1
@@ -1592,10 +1614,6 @@ spinel: test/reject/def_delegators_splat.rb:10: def_delegators with arguments ot
 spinel: test/reject/define_method_body_alias_of_capturing.rb:7: Module#define_method in a method body with a block that reads or writes that method's locals where the program aliases the name it defines (the alias would keep the environment of one run) is not supported (see docs/limitations.md)
 == test/reject/define_method_body_alias_of_capturing.rb [promote] rc=1
 spinel: test/reject/define_method_body_alias_of_capturing.rb:7: Module#define_method in a method body with a block that reads or writes that method's locals where the program aliases the name it defines (the alias would keep the environment of one run) is not supported (see docs/limitations.md)
-== test/reject/define_method_body_named_capture_write.rb [default] rc=1
-spinel: test/reject/define_method_body_named_capture_write.rb:7: Module#define_method in a method body with a block that writes a local of that method through a regex's named capture is not supported (see docs/limitations.md)
-== test/reject/define_method_body_named_capture_write.rb [promote] rc=1
-spinel: test/reject/define_method_body_named_capture_write.rb:7: Module#define_method in a method body with a block that writes a local of that method through a regex's named capture is not supported (see docs/limitations.md)
 == test/reject/define_method_body_nested_definer_captures.rb [default] rc=1
 spinel: test/reject/define_method_body_nested_definer_captures.rb:7: Module#define_method in a method body with a block that reads or writes a local from outside it, where the definer is inside another definer's block is not supported (see docs/limitations.md)
 == test/reject/define_method_body_nested_definer_captures.rb [promote] rc=1
@@ -2330,6 +2348,10 @@ spinel: 1 refusal, nothing written
 == test/reject/own_include_class_method_super.rb [promote] rc=1
 spinel: test/reject/own_include_class_method_super.rb:15: a class method `include` of the program that may call super or a builtin mixin is not supported by AOT compilation: the builtin mixin would add a module as the program runs, and a class's ancestors are fixed at compile time. Mix the module in with the builtin form, or define the method without it (see docs/limitations.md)
 spinel: 1 refusal, nothing written
+== test/reject/path_header_namespace_held_value.rb [default] rc=1
+spinel: test/reject/path_header_namespace_held_value.rb:13: `module Holder::HMAC`: the compiler does not resolve the value Holder holds (written at line 12) to a class or module, and line 19 reads HMAC through another namespace; write the namespace's own name
+== test/reject/path_header_namespace_held_value.rb [promote] rc=1
+spinel: test/reject/path_header_namespace_held_value.rb:13: `module Holder::HMAC`: the compiler does not resolve the value Holder holds (written at line 12) to a class or module, and line 19 reads HMAC through another namespace; write the namespace's own name
 == test/reject/pattern_value_const_range.rb [default] rc=1
 spinel: test/reject/pattern_value_const_range.rb:7: unsupported value constant pattern other than an Integer, Float, String or Symbol: node N (ConstantPathNode)
 spinel: 1 refusal, nothing written

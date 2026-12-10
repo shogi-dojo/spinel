@@ -1445,41 +1445,92 @@ sp_PolyArray *sp_math_lgamma(double x) {
    the initial capacity, so the common case is still one allocation and one
    fread. A failed read stops there and leaves its errno in *err (0 when the
    stream reached EOF), so the caller raises it under its own name. */
+#define SP_COLD_STR_MAX_LEN ((size_t)SP_STR_SIZE_MASK - sizeof(sp_str_hdr) - 2)
+
 const char *sp_slurp_stream_err(FILE *fp, int *err) {
   if (err) *err = 0;
   if (!fp) return &("\xff" "")[1];
-  /* a directory reads as EISDIR, as read(2) answers it. Asked first: the
-     end a seek reports for one is no size (ext4 answers its hash order's
-     end, near LONG_MAX), and the hint below would ask malloc for that */
-  { struct stat st;
-    if (err && fstat(fileno(fp), &st) == 0 && S_ISDIR(st.st_mode)) { *err = EISDIR; return &("\xff" "")[1]; } }
-  size_t cap = 8192;
-  long pos = ftell(fp);
-  if (pos >= 0 && fseek(fp, 0, SEEK_END) == 0) {
-    long end = ftell(fp);
-    if (fseek(fp, pos, SEEK_SET) != 0) { /* unseekable after all: start over */ }
-    if (end > pos) cap = (size_t)(end - pos) + 1;
+  /* One fstat covers both EISDIR (directory: ext4 seek end is near LONG_MAX)
+     and the size hint for regular files without 4 lseeks. */
+  struct stat st;
+  int have_st = (fstat(fileno(fp), &st) == 0);
+  if (have_st && S_ISDIR(st.st_mode)) {
+    if (err) *err = EISDIR;
+    return &("\xff" "")[1];
   }
-  char *buf = (char *)malloc(cap);
-  if (!buf) return &("\xff" "")[1];
-  size_t len = 0;
-  for (;;) {
-    if (len + 1 >= cap) {
-      size_t ncap = cap * 2;
-      char *nb = (char *)realloc(buf, ncap);
-      if (!nb) { free(buf); return &("\xff" "")[1]; }
-      buf = nb; cap = ncap;
+  char *buf = NULL;
+  SP_GC_ROOT_STR(buf);
+  size_t len = 0, cap = 0;
+  if (have_st && S_ISREG(st.st_mode)) {
+    off_t pos = ftello(fp);
+    if (pos >= 0 && st.st_size > pos) {
+      uint64_t rem = (uint64_t)(st.st_size - pos);
+      if (rem < SP_COLD_STR_MAX_LEN) {
+        size_t want = (size_t)rem + 1;
+        buf = sp_str_alloc(want);
+        size_t got = SP_SIG_BLOCKING(fread(buf, 1, want, fp));
+        if (got < want) {
+          int ferr = ferror(fp);
+          if (ferr && err) { int e = errno; if (e) { *err = e; return &("\xff" "")[1]; } }
+          if (got == 0) return sp_str_alloc(0);
+          if (got < want / 2) {
+            char *r = sp_str_alloc(got);
+            memcpy(r, buf, got);
+            return r;
+          }
+          buf[got] = 0;
+          sp_str_set_len(buf, got);
+          return buf;
+        }
+        len = got;
+        cap = want;
+      }
     }
-    size_t got = SP_SIG_BLOCKING(fread(buf + len, 1, cap - len - 1, fp));
-    len += got;
-    if (got == 0) { if (err && ferror(fp)) *err = errno; break; }
   }
-  char *r = sp_str_alloc(len);
-  if (len) memcpy(r, buf, len);
-  r[len] = 0;
-  sp_str_set_len(r, len);
-  free(buf);
-  return r;
+  if (!buf) {
+    char sb[4096];
+    size_t got = SP_SIG_BLOCKING(fread(sb, 1, sizeof(sb), fp));
+    if (got < sizeof(sb)) {
+      int ferr = ferror(fp);
+      if (ferr && err) { int e = errno; if (e) { *err = e; return &("\xff" "")[1]; } }
+      char *r = sp_str_alloc(got);
+      if (got) memcpy(r, sb, got);
+      return r;
+    }
+    cap = 8192;
+    buf = sp_str_alloc(cap);
+    memcpy(buf, sb, got);
+    len = got;
+  }
+  for (;;) {
+    if (len == cap) {
+      if (cap >= SP_COLD_STR_MAX_LEN) {
+        if (err) *err = ENOMEM;
+        sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      }
+      size_t ncap = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+      char *nb = sp_str_alloc(ncap);
+      memcpy(nb, buf, len);
+      buf = nb;
+      cap = ncap;
+    }
+    size_t want_more = cap - len;
+    size_t got = SP_SIG_BLOCKING(fread(buf + len, 1, want_more, fp));
+    len += got;
+    if (got < want_more) {
+      if (err && ferror(fp)) *err = errno;
+      if (got == 0 || feof(fp) || ferror(fp)) break;
+    }
+  }
+  if (err && *err) return &("\xff" "")[1];
+  if (len < cap / 2) {
+    char *r = sp_str_alloc(len);
+    if (len) memcpy(r, buf, len);
+    return r;
+  }
+  buf[len] = 0;
+  sp_str_set_len(buf, len);
+  return buf;
 }
 const char *sp_slurp_stream(FILE *fp) { return sp_slurp_stream_err(fp, NULL); }
 
@@ -1495,6 +1546,42 @@ const char *sp_slurp_stream(FILE *fp) { return sp_slurp_stream_err(fp, NULL); }
    exactly what stdio then holds cannot block. Round again. (#4307) */
 const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
   if (!f || !f->fp) return &("\xff" "")[1];
+  if (f->own_buf) {
+    char sb[4096];
+    char *gbuf = NULL;
+    SP_GC_ROOT_STR(gbuf);
+    char *buf = sb;
+    size_t cap = sizeof(sb), len = 0;
+    for (;;) {
+      size_t avail = sp_io_pending(f);
+      if (avail == 0) {
+        if (!sp_io_rbuf_fill(f)) break;
+        avail = sp_io_pending(f);
+        if (avail == 0) continue;
+      }
+      if (avail > cap - len) {
+        if (avail > SP_COLD_STR_MAX_LEN - len) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + avail;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        if (len) memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      size_t got = sp_io_rbuf_take(f, buf + len, cap - len);
+      len += got;
+    }
+    if (buf == gbuf && len >= cap / 2) {
+      gbuf[len] = 0;
+      sp_str_set_len(gbuf, len);
+      return gbuf;
+    }
+    char *r = sp_str_alloc(len);
+    if (len) memcpy(r, buf, len);
+    return r;
+  }
   size_t cap = 8192, len = 0;
   /* the collector's memory, not malloc's: a park below can raise (a close,
      IO#timeout, a reset on a socket), or a Thread#raise or #kill can land
@@ -1504,20 +1591,25 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
   for (;;) {
     if (!sp_io_wait_readable(f)) break;
     /* fgetc directly so a read error raises with io_fread's message; sp_io_getc would use io_fillbuf's */
-    if (!f->own_buf) sp_io_clear_stale(f->fp);
-    int ch = f->own_buf ? sp_io_rbuf_getc(f) : SP_SIG_BLOCKING(fgetc(f->fp));
-    if (ch == EOF) { if (!f->own_buf) sp_io_check_ferror(f, 0); break; }
+    sp_io_clear_stale(f->fp);
+    int ch = SP_SIG_BLOCKING(fgetc(f->fp));
+    if (ch == EOF) { sp_io_check_ferror(f, 0); break; }
     if (len + 2 >= cap) {
-      char *nb = sp_str_alloc(cap * 2);
+      if (cap >= SP_COLD_STR_MAX_LEN) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+      char *nb = sp_str_alloc(nc);
       memcpy(nb, buf, len);
-      buf = nb; cap *= 2;
+      buf = nb; cap = nc;
     }
     buf[len++] = (char)ch;
     /* whatever the same read(2) already delivered: no kernel wait for these */
     for (size_t avail; (avail = sp_io_pending(f)) > 0; ) {
-      if (len + avail + 1 >= cap) {
-        size_t nc = cap * 2;
-        while (len + avail + 1 >= nc) nc *= 2;
+      if (avail + 1 >= cap - len) {
+        if (avail > SP_COLD_STR_MAX_LEN - len) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + avail + 1;
+        if (need > SP_COLD_STR_MAX_LEN) need = SP_COLD_STR_MAX_LEN;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
         char *nb = sp_str_alloc(nc);
         memcpy(nb, buf, len);
         buf = nb; cap = nc;
@@ -1527,6 +1619,11 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
       if (got == 0) break;
     }
   }
+  if (len >= cap / 2) {
+    buf[len] = 0;
+    sp_str_set_len(buf, len);
+    return buf;
+  }
   char *r = sp_str_alloc(len);
   if (len) memcpy(r, buf, len);
   r[len] = 0;
@@ -1535,17 +1632,24 @@ const char *sp_slurp_stream_parked(sp_File *f) {SP_GC_ROOT(f);
 }
 
 const char *sp_file_read(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  if (sp_file_directory(path)) {
-    sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
-  }
   FILE *f = fopen(path, "r");
   if (!f) {
-    sp_raise_cls(errno == ENOENT ? "Errno::ENOENT" : errno == EACCES ? "Errno::EACCES" : "RuntimeError",
-                 sp_sprintf("%s @ rb_sysopen - %s", strerror(errno), path));
+    int e = errno;
+    if (e == EISDIR) {
+      sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
+    }
+    sp_raise_cls(e == ENOENT ? "Errno::ENOENT" : e == EACCES ? "Errno::EACCES" : "RuntimeError",
+                 sp_sprintf("%s @ rb_sysopen - %s", strerror(e), path));
     return &("\xff" "")[1];
   }
-  const char *r = sp_slurp_stream(f);
+  int e = 0;
+  const char *r = sp_slurp_stream_err(f, &e);
   fclose(f);
+  if (e) {
+    if (e == EISDIR) sp_raise_cls("Errno::EISDIR", sp_sprintf("Is a directory @ io_fread - %s", path));
+    errno = e;
+    sp_file_raise_errno("io_fread", path);
+  }
   /* a file's text has the default external encoding */
   if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)r);
   return r;
@@ -2279,63 +2383,247 @@ sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src) {SP_GC_ROOT_RBVAL(recv);SP
   return recv;
 }
 
-void sp_poly_combination_recur(sp_PolyArray *src, sp_int start, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);
-  if (k == 0) {
-    sp_PolyArray *cp = sp_PolyArray_new(); SP_GC_ROOT(cp);
-    for (sp_int i = 0; i < acc->len; i++) sp_PolyArray_push(cp, acc->data[i]);
-    sp_PolyArray_push(out, sp_box_poly_array(cp));
+#define SP_COMB_CAP_MAX ((sp_int)(1 << 20))
+
+static sp_int sp_comb_binom_cap(sp_int n, sp_int k) {
+  if (k < 0 || k > n) return 0;
+  if (k == 0 || k == n) return 1;
+  if (k > n - k) k = n - k;
+  uint64_t r = 1;
+  for (sp_int i = 1; i <= k; i++) {
+    uint64_t num = (uint64_t)(n - k + i);
+    if (num > UINT64_MAX / r) return SP_COMB_CAP_MAX;
+    r = (r * num) / (uint64_t)i;
+    if (r >= (uint64_t)SP_COMB_CAP_MAX) return SP_COMB_CAP_MAX;
+  }
+  return (sp_int)r;
+}
+
+static sp_int sp_comb_perm_cap(sp_int n, sp_int k) {
+  if (k < 0 || k > n) return 0;
+  uint64_t r = 1;
+  for (sp_int i = 0; i < k; i++) {
+    uint64_t f = (uint64_t)(n - i);
+    if (f > (uint64_t)SP_COMB_CAP_MAX / r) return SP_COMB_CAP_MAX;
+    r *= f;
+  }
+  return (sp_int)r;
+}
+
+static sp_int sp_comb_rcomb_cap(sp_int n, sp_int k) {
+  if (k < 0) return 0;
+  if (k == 0) return 1;
+  if (n <= 0) return 0;
+  uint64_t un = (uint64_t)n, uk = (uint64_t)k;
+  if (un - 1 > (uint64_t)INTPTR_MAX - uk) return SP_COMB_CAP_MAX;
+  return sp_comb_binom_cap((sp_int)(un + uk - 1), k);
+}
+
+static sp_int sp_comb_rperm_cap(sp_int n, sp_int k) {
+  if (k < 0) return 0;
+  if (k == 0) return 1;
+  if (n <= 0) return 0;
+  if (n == 1) return 1;
+  uint64_t r = 1;
+  for (sp_int i = 0; i < k; i++) {
+    if ((uint64_t)n > (uint64_t)SP_COMB_CAP_MAX / r) return SP_COMB_CAP_MAX;
+    r *= (uint64_t)n;
+  }
+  return (sp_int)r;
+}
+
+/* Leaf emitter for poly combinatorics: every sp_RbVal in buf is kept alive
+   by the caller's rooted src (and acc if base > 0), and Spinel's GC is
+   non-moving, so buf needs no per-node GC roots. */
+static inline void sp_poly_comb_emit(const sp_RbVal *buf, sp_int total_k, sp_PolyArray *out) {
+  sp_PolyArray *cp = sp_PolyArray_new_cap(total_k);
+  if (total_k > 0) {
+    memcpy(cp->data, buf, sizeof(sp_RbVal) * (size_t)total_k);
+    cp->len = total_k;
+    sp_gc_wb((void *)cp);
+  }
+  sp_PolyArray_push(out, sp_box_poly_array(cp));
+}
+
+static void sp_poly_comb_go(const sp_RbVal *sdata, sp_int n, sp_int start, sp_int rem,
+                            sp_RbVal *buf, sp_int depth, sp_int total_k, sp_PolyArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_poly_comb_emit(buf, total_k, out);
+    }
     return;
   }
-  for (sp_int i = start; i <= src->len - k; i++) {
-    sp_PolyArray_push(acc, src->data[i]);
-    sp_poly_combination_recur(src, i + 1, k - 1, acc, out);
-    acc->len--;
+  for (sp_int i = start; i <= n - rem; i++) {
+    buf[depth] = sdata[i];
+    sp_poly_comb_go(sdata, n, i + 1, rem - 1, buf, depth + 1, total_k, out);
   }
 }
 
-void sp_poly_repeated_combination_recur(sp_PolyArray *src, sp_int start, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);
-  if (k == 0) {
-    sp_PolyArray *cp = sp_PolyArray_new(); SP_GC_ROOT(cp);
-    for (sp_int i = 0; i < acc->len; i++) sp_PolyArray_push(cp, acc->data[i]);
-    sp_PolyArray_push(out, sp_box_poly_array(cp));
+static void sp_poly_rcomb_go(const sp_RbVal *sdata, sp_int n, sp_int start, sp_int rem,
+                             sp_RbVal *buf, sp_int depth, sp_int total_k, sp_PolyArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_poly_comb_emit(buf, total_k, out);
+    }
     return;
   }
-  for (sp_int i = start; i < src->len; i++) {
-    sp_PolyArray_push(acc, src->data[i]);
-    sp_poly_repeated_combination_recur(src, i, k - 1, acc, out);
-    acc->len--;
+  for (sp_int i = start; i < n; i++) {
+    buf[depth] = sdata[i];
+    sp_poly_rcomb_go(sdata, n, i, rem - 1, buf, depth + 1, total_k, out);
   }
 }
 
-void sp_poly_permutation_recur(sp_PolyArray *src, sp_int k, sp_IntArray *used, sp_PolyArray *acc, sp_PolyArray *out) {SP_GC_ROOT(src);SP_GC_ROOT(used);SP_GC_ROOT(acc);SP_GC_ROOT(out);
-  if (k == 0) {
-    sp_PolyArray *cp = sp_PolyArray_new(); SP_GC_ROOT(cp);
-    for (sp_int i = 0; i < acc->len; i++) sp_PolyArray_push(cp, acc->data[i]);
-    sp_PolyArray_push(out, sp_box_poly_array(cp));
+static void sp_poly_perm_go(const sp_RbVal *sdata, sp_int n, sp_int rem, uint8_t *used,
+                            sp_RbVal *buf, sp_int depth, sp_int total_k, sp_PolyArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      if (used[i]) continue;
+      buf[depth] = sdata[i];
+      sp_poly_comb_emit(buf, total_k, out);
+    }
     return;
   }
-  for (sp_int i = 0; i < src->len; i++) {
-    if (used->data[used->start + i]) continue;
-    used->data[used->start + i] = 1;
-    sp_PolyArray_push(acc, src->data[i]);
-    sp_poly_permutation_recur(src, k - 1, used, acc, out);
-    acc->len--;
-    used->data[used->start + i] = 0;
+  for (sp_int i = 0; i < n; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    buf[depth] = sdata[i];
+    sp_poly_perm_go(sdata, n, rem - 1, used, buf, depth + 1, total_k, out);
+    used[i] = 0;
   }
 }
 
-void sp_poly_repeated_permutation_recur(sp_PolyArray *src, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);
-  if (k == 0) {
-    sp_PolyArray *cp = sp_PolyArray_new(); SP_GC_ROOT(cp);
-    for (sp_int i = 0; i < acc->len; i++) sp_PolyArray_push(cp, acc->data[i]);
-    sp_PolyArray_push(out, sp_box_poly_array(cp));
+static void sp_poly_rperm_go(const sp_RbVal *sdata, sp_int n, sp_int rem,
+                             sp_RbVal *buf, sp_int depth, sp_int total_k, sp_PolyArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_poly_comb_emit(buf, total_k, out);
+    }
     return;
   }
-  for (sp_int i = 0; i < src->len; i++) {
-    sp_PolyArray_push(acc, src->data[i]);
-    sp_poly_repeated_permutation_recur(src, k - 1, acc, out);
-    acc->len--;
+  for (sp_int i = 0; i < n; i++) {
+    buf[depth] = sdata[i];
+    sp_poly_rperm_go(sdata, n, rem - 1, buf, depth + 1, total_k, out);
   }
+}
+
+static inline void sp_poly_comb_reserve(sp_PolyArray *out, sp_int est) {
+  if (est <= 0 || out->len > INTPTR_MAX - est) return;
+  sp_int need = out->len + est;
+  if (need > out->cap) {
+    if (out->head > 0) SP_ARR_REBASE(out);
+    if (need > out->cap) sp_PolyArray_grow_to(out, need);
+  }
+}
+
+static inline sp_int sp_poly_comb_total_k(sp_int base, sp_int k) {
+  if ((uintmax_t)k > SIZE_MAX / sizeof(sp_RbVal) || base > INTPTR_MAX - k) sp_oom_die();
+  sp_int total_k = base + k;
+  if ((uintmax_t)total_k > SIZE_MAX / sizeof(sp_RbVal)) sp_oom_die();
+  return total_k;
+}
+
+void sp_poly_combination_recur(sp_PolyArray *src, sp_int start, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {
+  SP_GC_ROOT(src); SP_GC_ROOT(acc); SP_GC_ROOT(out);
+  if (!src || !out || k < 0) return;
+  sp_int base = acc ? acc->len : 0;
+  if (k == 0) {
+    sp_poly_comb_emit(base ? acc->data : NULL, base, out);
+    return;
+  }
+  sp_int n = src->len;
+  if (start < 0 || start > n || k > n - start) return;
+  if (out->frozen) { sp_raise_frozen_array_at(out, SP_BUILTIN_POLY_ARRAY); return; }
+  sp_int total_k = sp_poly_comb_total_k(base, k);
+  sp_poly_comb_reserve(out, sp_comb_binom_cap(n - start, k));
+  sp_RbVal buf_sb[64];
+  sp_RbVal *buf = total_k <= 64 ? buf_sb : (sp_RbVal *)malloc(sizeof(sp_RbVal) * (size_t)total_k);
+  if (!buf) sp_oom_die();
+  if (base > 0) memcpy(buf, acc->data, sizeof(sp_RbVal) * (size_t)base);
+  sp_poly_comb_go(src->data, n, start, k, buf, base, total_k, out);
+  if (buf != buf_sb) free(buf);
+}
+
+void sp_poly_repeated_combination_recur(sp_PolyArray *src, sp_int start, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {
+  SP_GC_ROOT(src); SP_GC_ROOT(acc); SP_GC_ROOT(out);
+  if (!src || !out || k < 0) return;
+  sp_int base = acc ? acc->len : 0;
+  if (k == 0) {
+    sp_poly_comb_emit(base ? acc->data : NULL, base, out);
+    return;
+  }
+  sp_int n = src->len;
+  if (start < 0 || start >= n) return;
+  if (out->frozen) { sp_raise_frozen_array_at(out, SP_BUILTIN_POLY_ARRAY); return; }
+  sp_int total_k = sp_poly_comb_total_k(base, k);
+  sp_poly_comb_reserve(out, sp_comb_rcomb_cap(n - start, k));
+  sp_RbVal buf_sb[64];
+  sp_RbVal *buf = total_k <= 64 ? buf_sb : (sp_RbVal *)malloc(sizeof(sp_RbVal) * (size_t)total_k);
+  if (!buf) sp_oom_die();
+  if (base > 0) memcpy(buf, acc->data, sizeof(sp_RbVal) * (size_t)base);
+  sp_poly_rcomb_go(src->data, n, start, k, buf, base, total_k, out);
+  if (buf != buf_sb) free(buf);
+}
+
+void sp_poly_permutation_recur(sp_PolyArray *src, sp_int k, sp_IntArray *used, sp_PolyArray *acc, sp_PolyArray *out) {
+  SP_GC_ROOT(src); SP_GC_ROOT(used); SP_GC_ROOT(acc); SP_GC_ROOT(out);
+  if (!src || !out || k < 0) return;
+  sp_int base = acc ? acc->len : 0;
+  if (k == 0) {
+    sp_poly_comb_emit(base ? acc->data : NULL, base, out);
+    return;
+  }
+  sp_int n = src->len;
+  if (k > n) return;
+  if (out->frozen) { sp_raise_frozen_array_at(out, SP_BUILTIN_POLY_ARRAY); return; }
+  sp_int total_k = sp_poly_comb_total_k(base, k);
+  uint8_t used_sb[256];
+  uint8_t *ubuf = n <= 256 ? used_sb : (uint8_t *)malloc((size_t)n);
+  if (!ubuf) sp_oom_die();
+  sp_int avail = 0;
+  for (sp_int i = 0; i < n; i++) {
+    uint8_t u = (uint8_t)(used && i < used->len && used->data[used->start + i] != 0);
+    ubuf[i] = u;
+    if (!u) avail++;
+  }
+  if (k > avail) {
+    if (ubuf != used_sb) free(ubuf);
+    return;
+  }
+  sp_poly_comb_reserve(out, sp_comb_perm_cap(avail, k));
+  sp_RbVal buf_sb[64];
+  sp_RbVal *buf = total_k <= 64 ? buf_sb : (sp_RbVal *)malloc(sizeof(sp_RbVal) * (size_t)total_k);
+  if (!buf) {
+    if (ubuf != used_sb) free(ubuf);
+    sp_oom_die();
+  }
+  if (base > 0) memcpy(buf, acc->data, sizeof(sp_RbVal) * (size_t)base);
+  sp_poly_perm_go(src->data, n, k, ubuf, buf, base, total_k, out);
+  if (buf != buf_sb) free(buf);
+  if (ubuf != used_sb) free(ubuf);
+}
+
+void sp_poly_repeated_permutation_recur(sp_PolyArray *src, sp_int k, sp_PolyArray *acc, sp_PolyArray *out) {
+  SP_GC_ROOT(src); SP_GC_ROOT(acc); SP_GC_ROOT(out);
+  if (!src || !out || k < 0) return;
+  sp_int base = acc ? acc->len : 0;
+  if (k == 0) {
+    sp_poly_comb_emit(base ? acc->data : NULL, base, out);
+    return;
+  }
+  sp_int n = src->len;
+  if (n <= 0) return;
+  if (out->frozen) { sp_raise_frozen_array_at(out, SP_BUILTIN_POLY_ARRAY); return; }
+  sp_int total_k = sp_poly_comb_total_k(base, k);
+  sp_poly_comb_reserve(out, sp_comb_rperm_cap(n, k));
+  sp_RbVal buf_sb[64];
+  sp_RbVal *buf = total_k <= 64 ? buf_sb : (sp_RbVal *)malloc(sizeof(sp_RbVal) * (size_t)total_k);
+  if (!buf) sp_oom_die();
+  if (base > 0) memcpy(buf, acc->data, sizeof(sp_RbVal) * (size_t)base);
+  sp_poly_rperm_go(src->data, n, k, buf, base, total_k, out);
+  if (buf != buf_sb) free(buf);
 }
 
 int sp_json_kind(sp_RbVal v) {
@@ -2572,6 +2860,19 @@ static const char *sp_transpose_row_class(sp_RbVal rv) {
     default: return "Object";
   }
 }
+static sp_StrArray *sp_cold_str_array_new_cap(sp_int n) {
+  sp_StrArray *a = sp_StrArray_new();
+  if (n > SP_STRARR_INLINE) {
+    if ((uintmax_t)n > SIZE_MAX / sizeof(sp_strelem)) sp_oom_die();
+    sp_strelem *nd = (sp_strelem *)sp_pl_alloc(sizeof(sp_strelem) * (size_t)n);
+    if (!nd) sp_oom_die();
+    a->data = nd;
+    a->cap = n;
+    sp_gc_payload_resize(a, 0, sizeof(sp_strelem) * (size_t)n);
+  }
+  return a;
+}
+
 sp_PolyArray *sp_poly_array_transpose(sp_PolyArray *rows) {
   SP_GC_SAVE();
   SP_GC_ROOT(rows);
@@ -2580,85 +2881,157 @@ sp_PolyArray *sp_poly_array_transpose(sp_PolyArray *rows) {
   /* Keep typed columns only when all rows have the same representation. */
   sp_int ncols = -1;   /* -1 until the first row fixes it; ragged rows raise (#2979) */
   int16_t kind = 0; /* 0=unknown, SP_BUILTIN_INT_ARRAY, SP_BUILTIN_FLT_ARRAY, SP_BUILTIN_STR_ARRAY */
-  /* an Integer column holds nil where a row may (its may_nil) or where a row
-     of another kind leaves the slot's nil: decided once per call */
+  int any_nilbits = 0;
+  int all_poly = 1;
+  sp_RbVal *rdata = rows->data;
   for (sp_int r = 0; r < nrows; r++) {
-    sp_RbVal rv = rows->data[r];
+    sp_RbVal rv = rdata[r];
     /* a row that is no Array is CRuby's TypeError, not a row of nothing */
     if (!sp_transpose_row_p(rv))
       sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Array", sp_transpose_row_class(rv)));
     sp_int rlen = 0;
-    if (rv.cls_id == SP_BUILTIN_INT_ARRAY)  { rlen = ((sp_IntArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_INT_ARRAY; }
-    else if (rv.cls_id == SP_BUILTIN_FLT_ARRAY) { rlen = ((sp_FloatArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_FLT_ARRAY; }
-    else if (rv.cls_id == SP_BUILTIN_STR_ARRAY) { rlen = ((sp_StrArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_STR_ARRAY; }
-    else if (rv.cls_id == SP_BUILTIN_POLY_ARRAY) { rlen = ((sp_PolyArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_POLY_ARRAY; }
-    else if (rv.cls_id == SP_BUILTIN_PTR_ARRAY) { rlen = ((sp_PtrArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_POLY_ARRAY; }   /* a row of rows or objects reads generically (#4486) */
-    else if (rv.cls_id == SP_BUILTIN_SYM_ARRAY) { rlen = ((sp_IntArray *)rv.v.p)->len; if(!kind) kind = SP_BUILTIN_POLY_ARRAY; }
+    if (rv.cls_id == SP_BUILTIN_INT_ARRAY) {
+      sp_IntArray *ia = (sp_IntArray *)rv.v.p;
+      rlen = ia->len;
+      if (!kind) kind = SP_BUILTIN_INT_ARRAY;
+      if (ia->nilbits) any_nilbits = 1;
+      all_poly = 0;
+    } else if (rv.cls_id == SP_BUILTIN_FLT_ARRAY) {
+      sp_FloatArray *fa = (sp_FloatArray *)rv.v.p;
+      rlen = fa->len;
+      if (!kind) kind = SP_BUILTIN_FLT_ARRAY;
+      if (fa->nilbits) any_nilbits = 1;
+      all_poly = 0;
+    } else if (rv.cls_id == SP_BUILTIN_STR_ARRAY) {
+      rlen = ((sp_StrArray *)rv.v.p)->len;
+      if (!kind) kind = SP_BUILTIN_STR_ARRAY;
+      all_poly = 0;
+    } else if (rv.cls_id == SP_BUILTIN_POLY_ARRAY) {
+      rlen = ((sp_PolyArray *)rv.v.p)->len;
+      if (!kind) kind = SP_BUILTIN_POLY_ARRAY;
+    } else if (rv.cls_id == SP_BUILTIN_PTR_ARRAY) {
+      rlen = ((sp_PtrArray *)rv.v.p)->len;
+      if (!kind) kind = SP_BUILTIN_POLY_ARRAY;
+      all_poly = 0;
+    } else if (rv.cls_id == SP_BUILTIN_SYM_ARRAY) {
+      rlen = ((sp_IntArray *)rv.v.p)->len;
+      if (!kind) kind = SP_BUILTIN_POLY_ARRAY;
+      all_poly = 0;
+    }
     if (kind != rv.cls_id) kind = SP_BUILTIN_POLY_ARRAY;
     if (ncols < 0) ncols = rlen;
     else if (rlen != ncols)
       sp_raise_cls("IndexError", sp_sprintf("element size differs (%lld should be %lld)",
                                             (long long)rlen, (long long)ncols));
   }
-  if (ncols < 0) ncols = 0;
-  sp_PolyArray *result = sp_PolyArray_new();
+  if (ncols <= 0) return sp_PolyArray_new();
+  sp_PolyArray *result = sp_PolyArray_new_cap(ncols);
   SP_GC_ROOT(result);
-  for (sp_int c = 0; c < ncols; c++) {
-    sp_RbVal cv = sp_box_nil();
-    if (kind == SP_BUILTIN_INT_ARRAY) {
-      sp_IntArray *col = sp_IntArray_new();
-      SP_GC_ROOT(col);
+  if (kind == SP_BUILTIN_INT_ARRAY) {
+    if (!any_nilbits) {
+      const sp_int *rptr_sb[256];
+      const sp_int **rptr = nrows <= 256 ? rptr_sb : (const sp_int **)malloc(sizeof(const sp_int *) * (size_t)nrows);
+      if (!rptr) sp_oom_die();
       for (sp_int r = 0; r < nrows; r++) {
-        sp_RbVal rv = rows->data[r];
-        sp_oint val = sp_oint_nil();
-        if (rv.tag == SP_TAG_OBJ && rv.cls_id == SP_BUILTIN_INT_ARRAY) {
-          sp_IntArray *row = (sp_IntArray *)rv.v.p;
-          if (c < row->len) val = sp_IntArray_oget(row, c);
-        }
-        sp_IntArray_push_o(col, val);
+        sp_IntArray *row = (sp_IntArray *)rdata[r].v.p;
+        rptr[r] = row->data + row->start;
       }
-      cv.tag = SP_TAG_OBJ; cv.cls_id = SP_BUILTIN_INT_ARRAY; cv.v.p = col;
-    }
-else if (kind == SP_BUILTIN_FLT_ARRAY) {
-      sp_FloatArray *col = sp_FloatArray_new();
-      SP_GC_ROOT(col);
-      for (sp_int r = 0; r < nrows; r++) {
-        sp_RbVal rv = rows->data[r];
-        sp_ofloat val = sp_ofloat_nil();
-        if (rv.tag == SP_TAG_OBJ && rv.cls_id == SP_BUILTIN_FLT_ARRAY) {
-          sp_FloatArray *row = (sp_FloatArray *)rv.v.p;
-          if (c < row->len) val = sp_FloatArray_oget(row, c);
-        }
-        sp_FloatArray_push_o(col, val);
+      for (sp_int c = 0; c < ncols; c++) {
+        sp_IntArray *col = sp_IntArray_new_cap(nrows);
+        sp_int *dst = col->data;
+        for (sp_int r = 0; r < nrows; r++) dst[r] = rptr[r][c];
+        col->len = nrows;
+        sp_gc_wb((void *)result);
+        result->data[c] = sp_box_obj(col, SP_BUILTIN_INT_ARRAY);
+        result->len = c + 1;
       }
-      cv.tag = SP_TAG_OBJ; cv.cls_id = SP_BUILTIN_FLT_ARRAY; cv.v.p = col;
-    }
-else if (kind == SP_BUILTIN_STR_ARRAY) {
-      sp_StrArray *col = sp_StrArray_new();
-      SP_GC_ROOT(col);
-      for (sp_int r = 0; r < nrows; r++) {
-        sp_RbVal rv = rows->data[r];
-        sp_strelem val = sp_String_new_shared(sp_str_empty);
-        if (rv.tag == SP_TAG_OBJ && rv.cls_id == SP_BUILTIN_STR_ARRAY) {
-          sp_StrArray *row = (sp_StrArray *)rv.v.p;
-          if (c < row->len && row->data[c]) val = row->data[c];
+      if (rptr != rptr_sb) free(rptr);
+    } else {
+      for (sp_int c = 0; c < ncols; c++) {
+        sp_IntArray *col = sp_IntArray_new_cap(nrows);
+        for (sp_int r = 0; r < nrows; r++) {
+          sp_IntArray *row = (sp_IntArray *)rdata[r].v.p;
+          sp_IntArray_push_o(col, sp_IntArray_oget(row, c));
         }
-        sp_StrArray_push_e(col, val);
+        sp_gc_wb((void *)result);
+        result->data[c] = sp_box_obj(col, SP_BUILTIN_INT_ARRAY);
+        result->len = c + 1;
       }
-      cv.tag = SP_TAG_OBJ; cv.cls_id = SP_BUILTIN_STR_ARRAY; cv.v.p = col;
     }
-    else if (kind == SP_BUILTIN_POLY_ARRAY) {
-      /* Mixed row kinds need boxed columns; read each row in its own
-         representation, preserving nils and pointer-array elements. */
-      sp_PolyArray *col = sp_PolyArray_new();
-      SP_GC_ROOT(col);
+  } else if (kind == SP_BUILTIN_FLT_ARRAY) {
+    if (!any_nilbits) {
+      const sp_float *rptr_sb[256];
+      const sp_float **rptr = nrows <= 256 ? rptr_sb : (const sp_float **)malloc(sizeof(const sp_float *) * (size_t)nrows);
+      if (!rptr) sp_oom_die();
+      for (sp_int r = 0; r < nrows; r++)
+        rptr[r] = ((sp_FloatArray *)rdata[r].v.p)->data;
+      for (sp_int c = 0; c < ncols; c++) {
+        sp_FloatArray *col = sp_FloatArray_new_cap(nrows);
+        sp_float *dst = col->data;
+        for (sp_int r = 0; r < nrows; r++) dst[r] = rptr[r][c];
+        col->len = nrows;
+        sp_gc_wb((void *)result);
+        result->data[c] = sp_box_obj(col, SP_BUILTIN_FLT_ARRAY);
+        result->len = c + 1;
+      }
+      if (rptr != rptr_sb) free(rptr);
+    } else {
+      for (sp_int c = 0; c < ncols; c++) {
+        sp_FloatArray *col = sp_FloatArray_new_cap(nrows);
+        for (sp_int r = 0; r < nrows; r++) {
+          sp_FloatArray *row = (sp_FloatArray *)rdata[r].v.p;
+          sp_FloatArray_push_o(col, sp_FloatArray_oget(row, c));
+        }
+        sp_gc_wb((void *)result);
+        result->data[c] = sp_box_obj(col, SP_BUILTIN_FLT_ARRAY);
+        result->len = c + 1;
+      }
+    }
+  } else if (kind == SP_BUILTIN_STR_ARRAY) {
+    const sp_strelem *rptr_sb[256];
+    const sp_strelem **rptr = nrows <= 256 ? rptr_sb : (const sp_strelem **)malloc(sizeof(const sp_strelem *) * (size_t)nrows);
+    if (!rptr) sp_oom_die();
+    for (sp_int r = 0; r < nrows; r++)
+      rptr[r] = ((sp_StrArray *)rdata[r].v.p)->data;
+    for (sp_int c = 0; c < ncols; c++) {
+      sp_StrArray *col = sp_cold_str_array_new_cap(nrows);
+      sp_strelem *dst = col->data;
+      for (sp_int r = 0; r < nrows; r++) dst[r] = rptr[r][c];
+      col->len = nrows;
+      sp_gc_wb((void *)col);
+      sp_gc_wb((void *)result);
+      result->data[c] = sp_box_obj(col, SP_BUILTIN_STR_ARRAY);
+      result->len = c + 1;
+    }
+    if (rptr != rptr_sb) free(rptr);
+  } else if (all_poly) {
+    const sp_RbVal *rptr_sb[256];
+    const sp_RbVal **rptr = nrows <= 256 ? rptr_sb : (const sp_RbVal **)malloc(sizeof(const sp_RbVal *) * (size_t)nrows);
+    if (!rptr) sp_oom_die();
+    for (sp_int r = 0; r < nrows; r++)
+      rptr[r] = ((sp_PolyArray *)rdata[r].v.p)->data;
+    for (sp_int c = 0; c < ncols; c++) {
+      sp_PolyArray *col = sp_PolyArray_new_cap(nrows);
+      sp_RbVal *dst = col->data;
+      for (sp_int r = 0; r < nrows; r++) dst[r] = rptr[r][c];
+      col->len = nrows;
+      sp_gc_wb((void *)col);
+      sp_gc_wb((void *)result);
+      result->data[c] = sp_box_obj(col, SP_BUILTIN_POLY_ARRAY);
+      result->len = c + 1;
+    }
+    if (rptr != rptr_sb) free(rptr);
+  } else {
+    /* Mixed row kinds need boxed columns; read each row in its own
+       representation, preserving nils and pointer-array elements. */
+    for (sp_int c = 0; c < ncols; c++) {
+      sp_PolyArray *col = sp_PolyArray_new_cap(nrows);
+      sp_RbVal *dst = col->data;
       for (sp_int r = 0; r < nrows; r++) {
-        sp_RbVal rv = rows->data[r];
+        sp_RbVal rv = rdata[r];
         sp_RbVal val = sp_box_nil();
-        if (rv.tag == SP_TAG_OBJ && rv.cls_id == SP_BUILTIN_POLY_ARRAY) {
-          sp_PolyArray *row = (sp_PolyArray *)rv.v.p;
-          if (c < row->len) val = row->data[c];
-        }
+        if (rv.cls_id == SP_BUILTIN_POLY_ARRAY)
+          val = ((sp_PolyArray *)rv.v.p)->data[c];
         else if (rv.cls_id == SP_BUILTIN_INT_ARRAY)
           val = sp_box_oint(sp_IntArray_oget((sp_IntArray *)rv.v.p, c));
         else if (rv.cls_id == SP_BUILTIN_SYM_ARRAY)
@@ -2666,14 +3039,17 @@ else if (kind == SP_BUILTIN_STR_ARRAY) {
         else if (rv.cls_id == SP_BUILTIN_FLT_ARRAY)
           val = sp_box_ofloat(sp_FloatArray_oget((sp_FloatArray *)rv.v.p, c));
         else if (rv.cls_id == SP_BUILTIN_STR_ARRAY)
-          val = SP_SEBOX(sp_StrArray_get_e((sp_StrArray *)rv.v.p, c));
-        else if (rv.tag == SP_TAG_OBJ && rv.cls_id == SP_BUILTIN_PTR_ARRAY)
+          val = SP_SEBOX(((sp_StrArray *)rv.v.p)->data[c]);
+        else if (rv.cls_id == SP_BUILTIN_PTR_ARRAY)
           val = sp_PtrArray_get_box((sp_PtrArray *)rv.v.p, c);
-        sp_PolyArray_push(col, val);
+        dst[r] = val;
       }
-      cv.tag = SP_TAG_OBJ; cv.cls_id = SP_BUILTIN_POLY_ARRAY; cv.v.p = col;
+      col->len = nrows;
+      sp_gc_wb((void *)col);
+      sp_gc_wb((void *)result);
+      result->data[c] = sp_box_obj(col, SP_BUILTIN_POLY_ARRAY);
+      result->len = c + 1;
     }
-    sp_PolyArray_push(result, cv);
   }
   return result;
 }
@@ -3368,6 +3744,15 @@ static inline void sp_gets_tls_trim(void) {
   }
 }
 
+static inline void sp_gets_tls_return(char *buf, size_t bcap) {
+  if (bcap <= 65536 && !sp_gets_tls_buf) {
+    sp_gets_tls_buf = buf;
+    sp_gets_tls_cap = bcap;
+  } else {
+    free(buf);
+  }
+}
+
 const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool chomp) {SP_GC_ROOT(f);SP_GC_ROOT_STR(sep);
   SP_IO_OPEN(f);
   sp_io_check_readable(f);
@@ -3376,10 +3761,10 @@ const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool 
   /* an empty separator is paragraph mode, a nil one (NULL) reads to the end;
      a separator that starts with a NUL byte is not empty (strlen cannot tell) */
   int para = sep && sep[0] == '\0' && sp_str_byte_len(sep) == 0;
-  if (para) sep = "\n\n";
+  if (para) sep = SPL("\n\n");
   size_t sl = para ? 2 : sp_str_byte_len(sep);
   int bin = sp_File_reads_binary(f);
-  /* fast path: any single-byte separator that cannot collide with a UTF-8
+  /* fast path 1: any single-byte separator that cannot collide with a UTF-8
      continuation byte, with no limit, reads via getdelim (or directly from
      own_buf) instead of fgetc per byte. getdelim answers the line whole,
      however long, with its byte count, so a NUL inside it neither ends the
@@ -3409,10 +3794,128 @@ const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool 
       }
       r = sp_str_alloc(n);
       if (n) memcpy(r, buf, n);
-      if (bcap <= 65536 && !sp_gets_tls_buf) { sp_gets_tls_buf = buf; sp_gets_tls_cap = bcap; }
-      else free(buf);
+      sp_gets_tls_return(buf, bcap);
     }
     if (bin) sp_str_mark_binary(r);   /* a socket's line is BINARY */
+    f->lineno++;
+    return r;
+  }
+  /* fast path 2: gets(nil) with no limit reads remaining stream in bulk. */
+  if (!sep && limit <= 0) {
+    int e = 0;
+    const char *r;
+    if (f->own_buf || f->park == 2) {
+      r = sp_slurp_stream_parked(f);
+    } else {
+      sp_io_clear_stale(f->fp);
+      r = sp_slurp_stream_err(f->fp, &e);
+      if (e) sp_io_raise_read_error(f, e, 1);
+    }
+    if (!r || sp_str_byte_len(r) == 0) return NULL;
+    if (bin) sp_str_mark_binary((char *)r);
+    f->lineno++;
+    return r;
+  }
+  /* fast path 3: multi-byte separator (e.g. "\r\n", paragraph mode "" -> "\n\n",
+     custom delimiters) with no limit scans via memchr on own_buf or loops
+     sp_io_getdelim on the separator's last byte for stdio. */
+  if (sl > 1 && limit <= 0) {
+    if (para) {
+      int ch;
+      while ((ch = sp_io_getc(f)) == '\n') { }
+      if (ch == EOF) return NULL;
+      sp_io_ungetc(f, ch);
+    }
+    char *r = NULL;
+    SP_GC_ROOT_STR(r);
+    int ended = 0;
+    if (f->own_buf) {
+      r = sp_io_rbuf_getsep_str(f, sep, sl, bin, chomp, &ended);
+    } else {
+      unsigned char last = (unsigned char)sep[sl - 1];
+      sp_gets_tls_trim();
+      ssize_t got = sp_io_getdelim(f, &sp_gets_tls_buf, &sp_gets_tls_cap, last);
+      if (got < 0) {
+        sp_gets_tls_trim();
+        return NULL;
+      }
+      char *buf = sp_gets_tls_buf;
+      size_t bcap = sp_gets_tls_cap;
+      sp_gets_tls_buf = NULL;
+      sp_gets_tls_cap = 0;
+      size_t n = (size_t)got;
+      if (n > SP_COLD_STR_MAX_LEN) {
+        sp_gets_tls_return(buf, bcap);
+        sp_raise_cls("NoMemoryError", "failed to allocate memory");
+      }
+      int matched = n >= sl && (unsigned char)buf[n - 1] == last &&
+                    (bin || !(((unsigned char)buf[n - sl] & 0xC0) == 0x80 && n > sl)) &&
+                    memcmp(buf + n - sl, sep, sl) == 0;
+      if (matched || n == 0 || (unsigned char)buf[n - 1] != last) {
+        ended = matched;
+        if (chomp && ended) n -= sl;
+        r = sp_str_alloc(n);
+        if (n) memcpy(r, buf, n);
+        sp_gets_tls_return(buf, bcap);
+      } else {
+        size_t acap = n < 256 ? 512 : (n <= SP_COLD_STR_MAX_LEN / 2 ? n * 2 : SP_COLD_STR_MAX_LEN);
+        char *acc = sp_str_alloc(acap);
+        SP_GC_ROOT_STR(acc);
+        memcpy(acc, buf, n);
+        sp_gets_tls_return(buf, bcap);
+        size_t len = n;
+        for (;;) {
+          sp_gets_tls_trim();
+          ssize_t g2 = sp_io_getdelim(f, &sp_gets_tls_buf, &sp_gets_tls_cap, last);
+          if (g2 < 0) { sp_gets_tls_trim(); break; }
+          char *b2 = sp_gets_tls_buf;
+          size_t bc2 = sp_gets_tls_cap;
+          sp_gets_tls_buf = NULL;
+          sp_gets_tls_cap = 0;
+          size_t m = (size_t)g2;
+          if (m == 0) { sp_gets_tls_return(b2, bc2); break; }
+          if (m > acap - len) {
+            if (m > SP_COLD_STR_MAX_LEN - len) {
+              sp_gets_tls_return(b2, bc2);
+              sp_raise_cls("NoMemoryError", "failed to allocate memory");
+            }
+            size_t need = len + m;
+            size_t nc = acap <= SP_COLD_STR_MAX_LEN / 2 ? acap * 2 : SP_COLD_STR_MAX_LEN;
+            while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+            char *na = sp_str_alloc(nc);
+            memcpy(na, acc, len);
+            acc = na;
+            acap = nc;
+          }
+          memcpy(acc + len, b2, m);
+          len += m;
+          sp_gets_tls_return(b2, bc2);
+          if ((unsigned char)acc[len - 1] != last) break;
+          if (len >= sl &&
+              (bin || !(((unsigned char)acc[len - sl] & 0xC0) == 0x80 && len > sl)) &&
+              memcmp(acc + len - sl, sep, sl) == 0) {
+            ended = 1;
+            break;
+          }
+        }
+        if (chomp && ended) len -= sl;
+        if (len >= acap / 2) {
+          acc[len] = 0;
+          sp_str_set_len(acc, len);
+          r = acc;
+        } else {
+          r = sp_str_alloc(len);
+          if (len) memcpy(r, acc, len);
+        }
+      }
+    }
+    if (para && ended) {
+      int ch;
+      while ((ch = sp_io_getc(f)) == '\n') { }
+      if (ch != EOF) sp_io_ungetc(f, ch);
+    }
+    if (!r) return NULL;
+    if (bin) sp_str_mark_binary(r);
     f->lineno++;
     return r;
   }
@@ -3430,33 +3933,71 @@ const char *sp_File_gets_sep(sp_File *f, const char *sep, sp_int limit, sp_bool 
   /* a paragraph does not start with blank lines */
   if (para) {
     while ((ch = sp_io_getc(f)) == '\n') { }
-    if (ch != EOF) sp_io_ungetc(f, ch);
+    if (ch == EOF) return NULL;
+    sp_io_ungetc(f, ch);
   }
   int ended = 0, extra = 16;
   sp_int lim = limit;
-  while ((ch = sp_io_getc(f)) != EOF) {
-    if (len + 2 > cap) {
-      size_t nc = cap * 2;
-      char *nb = sp_str_alloc(nc);
-      memcpy(nb, buf, len);
-      gbuf = nb;
-      buf = nb;
-      cap = nc;
+  if (f->own_buf) {
+    for (;;) {
+      size_t rem = lim > 0 ? (size_t)(lim - (sp_int)len) : (cap - len);
+      if (len + 2 > cap || (rem > cap - len && cap < 4096)) {
+        size_t want_room = rem < 4096 ? rem : 4096;
+        if (want_room + 2 > SP_COLD_STR_MAX_LEN - len)
+          sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t need = len + want_room + 2;
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        while (nc < need) nc = nc <= SP_COLD_STR_MAX_LEN / 2 ? nc * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        if (len) memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      size_t room = cap - len;
+      size_t max_take = (lim > 0 && (size_t)(lim - (sp_int)len) < room) ? (size_t)(lim - (sp_int)len) : room;
+      size_t got = sp_io_rbuf_take_until(f, buf, len, max_take, sep, sl, bin, &ended);
+      if (got == 0) {
+        if (!sp_io_rbuf_fill(f)) break;
+        continue;
+      }
+      len += got;
+      if (ended) break;
+      if (lim > 0 && (sp_int)len == lim) {
+        if (extra > 0 && !bin && sp_File_tail_incomplete((const unsigned char *)buf, len)) {
+          lim = (sp_int)len + 1;
+          extra--;
+          continue;
+        }
+        break;
+      }
     }
-    buf[len++] = (char)ch;
-    /* the separator ends the line where it is matched whole, and not where
-       it would start inside a character (on a continuation byte) */
-    if (sl && (unsigned char)ch == (unsigned char)sep[sl - 1] && len >= sl &&
-        (bin || !(((unsigned char)buf[len - sl] & 0xC0) == 0x80 && len > sl)) &&
-        memcmp(buf + len - sl, sep, sl) == 0) { ended = 1; break; }
-    /* the limit cuts the line wherever it falls (CRuby 4.0.9; 4.0.7's
-       getline let a byte that could end a longer separator pass it
-       unchecked, and read on to the end) */
-    if (lim > 0 && (sp_int)len == lim) {
-      /* as CRuby's getline: a limit that falls inside a character reads on to
-         its end (by up to 16 bytes) */
-      if (extra > 0 && !bin && sp_File_tail_incomplete((const unsigned char *)buf, len)) { lim = (sp_int)len + 1; extra--; continue; }
-      break;
+  } else {
+    while ((ch = sp_io_getc(f)) != EOF) {
+      if (len + 2 > cap) {
+        if (cap >= SP_COLD_STR_MAX_LEN) sp_raise_cls("NoMemoryError", "failed to allocate memory");
+        size_t nc = cap <= SP_COLD_STR_MAX_LEN / 2 ? cap * 2 : SP_COLD_STR_MAX_LEN;
+        char *nb = sp_str_alloc(nc);
+        memcpy(nb, buf, len);
+        gbuf = nb;
+        buf = nb;
+        cap = nc;
+      }
+      buf[len++] = (char)ch;
+      /* the separator ends the line where it is matched whole, and not where
+         it would start inside a character (on a continuation byte) */
+      if (sl && (unsigned char)ch == (unsigned char)sep[sl - 1] && len >= sl &&
+          (bin || !(((unsigned char)buf[len - sl] & 0xC0) == 0x80 && len > sl)) &&
+          memcmp(buf + len - sl, sep, sl) == 0) { ended = 1; break; }
+      /* the limit cuts the line wherever it falls (CRuby 4.0.9; 4.0.7's
+         getline let a byte that could end a longer separator pass it
+         unchecked, and read on to the end) */
+      if (lim > 0 && (sp_int)len == lim) {
+        /* as CRuby's getline: a limit that falls inside a character reads on to
+           its end (by up to 16 bytes) */
+        if (extra > 0 && !bin && sp_File_tail_incomplete((const unsigned char *)buf, len)) { lim = (sp_int)len + 1; extra--; continue; }
+        break;
+      }
     }
   }
   /* and the blank lines after one are not part of the next */
@@ -5375,14 +5916,276 @@ sp_int sp_io_copy_stream(const char *src, const char *dst) {SP_GC_ROOT_STR(src);
 
 /* Array#combination / permutation over an int array (lib-only; the recursion
    helpers stay file-static, the four entry points are declared in spinel_rt.h). */
-static void sp_int_combination_recur(sp_IntArray*src,sp_int start,sp_int k,sp_IntArray*acc,sp_PtrArray*out){SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);if(k==0){sp_IntArray*cp=sp_IntArray_new();for(sp_int i=0;i<acc->len;i++)sp_IntArray_push_o(cp,sp_IntArray_oget(acc,i));sp_PtrArray_push(out,cp);return;}for(sp_int i=start;i<=src->len-k;i++){sp_IntArray_push_o(acc,sp_IntArray_oget(src,i));sp_int_combination_recur(src,i+1,k-1,acc,out);(void)sp_IntArray_pop_o(acc);}}
-sp_PtrArray*sp_IntArray_combination(sp_IntArray*a,sp_int k){SP_GC_ROOT(a);sp_PtrArray*out=sp_PtrArray_new();SP_GC_ROOT(out);if(!a||k<0||k>a->len)return out;sp_IntArray*acc=sp_IntArray_new();SP_GC_ROOT(acc);sp_int_combination_recur(a,0,k,acc,out);return out;}
-static void sp_int_repeated_combination_recur(sp_IntArray*src,sp_int start,sp_int k,sp_IntArray*acc,sp_PtrArray*out){SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);if(k==0){sp_IntArray*cp=sp_IntArray_new();for(sp_int i=0;i<acc->len;i++)sp_IntArray_push_o(cp,sp_IntArray_oget(acc,i));sp_PtrArray_push(out,cp);return;}for(sp_int i=start;i<src->len;i++){sp_IntArray_push_o(acc,sp_IntArray_oget(src,i));sp_int_repeated_combination_recur(src,i,k-1,acc,out);(void)sp_IntArray_pop_o(acc);}}
-sp_PtrArray*sp_IntArray_repeated_combination(sp_IntArray*a,sp_int k){SP_GC_ROOT(a);sp_PtrArray*out=sp_PtrArray_new();SP_GC_ROOT(out);if(!a||k<0)return out;sp_IntArray*acc=sp_IntArray_new();SP_GC_ROOT(acc);sp_int_repeated_combination_recur(a,0,k,acc,out);return out;}
-static void sp_int_permutation_recur(sp_IntArray*src,sp_int k,sp_IntArray*used,sp_IntArray*acc,sp_PtrArray*out){SP_GC_ROOT(src);SP_GC_ROOT(used);SP_GC_ROOT(acc);SP_GC_ROOT(out);if(k==0){sp_IntArray*cp=sp_IntArray_new();for(sp_int i=0;i<acc->len;i++)sp_IntArray_push_o(cp,sp_IntArray_oget(acc,i));sp_PtrArray_push(out,cp);return;}for(sp_int i=0;i<src->len;i++){if(used->data[used->start+i])continue;used->data[used->start+i]=1;sp_IntArray_push_o(acc,sp_IntArray_oget(src,i));sp_int_permutation_recur(src,k-1,used,acc,out);(void)sp_IntArray_pop_o(acc);used->data[used->start+i]=0;}}
-static void sp_int_repeated_permutation_recur(sp_IntArray*src,sp_int k,sp_IntArray*acc,sp_PtrArray*out){SP_GC_ROOT(src);SP_GC_ROOT(acc);SP_GC_ROOT(out);if(k==0){sp_IntArray*cp=sp_IntArray_new();SP_GC_ROOT(cp);for(sp_int i=0;i<acc->len;i++)sp_IntArray_push_o(cp,sp_IntArray_oget(acc,i));sp_PtrArray_push(out,cp);return;}for(sp_int i=0;i<src->len;i++){sp_IntArray_push_o(acc,sp_IntArray_oget(src,i));sp_int_repeated_permutation_recur(src,k-1,acc,out);(void)sp_IntArray_pop_o(acc);}}
-sp_PtrArray*sp_IntArray_repeated_permutation(sp_IntArray*a,sp_int k){SP_GC_ROOT(a);sp_PtrArray*out=sp_PtrArray_new();SP_GC_ROOT(out);if(!a||k<0)return out;sp_IntArray*acc=sp_IntArray_new();SP_GC_ROOT(acc);sp_int_repeated_permutation_recur(a,k,acc,out);return out;}
-sp_PtrArray*sp_IntArray_permutation(sp_IntArray*a,sp_int k){SP_GC_ROOT(a);sp_PtrArray*out=sp_PtrArray_new();SP_GC_ROOT(out);if(!a||k<0||k>a->len)return out;sp_IntArray*used=sp_IntArray_new();SP_GC_ROOT(used);for(sp_int i=0;i<a->len;i++)sp_IntArray_push(used,0);sp_IntArray*acc=sp_IntArray_new();SP_GC_ROOT(acc);sp_int_permutation_recur(a,k,used,acc,out);return out;}
+static inline void sp_int_comb_emit(const sp_int *buf, sp_int k, sp_PtrArray *out) {
+  sp_IntArray *cp = sp_IntArray_new_cap(k);
+  if (k > 0) {
+    memcpy(cp->data, buf, sizeof(sp_int) * (size_t)k);
+    cp->len = k;
+  }
+  sp_PtrArray_push(out, cp);
+}
+
+static inline void sp_oint_comb_emit(const sp_oint *buf, sp_int k, sp_PtrArray *out) {
+  sp_IntArray *cp = sp_IntArray_new_cap(k);
+  for (sp_int i = 0; i < k; i++) sp_IntArray_push_o(cp, buf[i]);
+  sp_PtrArray_push(out, cp);
+}
+
+static void sp_int_comb_go(const sp_int *sdata, sp_int n, sp_int start, sp_int rem,
+                           sp_int *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_int_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = start; i <= n - rem; i++) {
+    buf[depth] = sdata[i];
+    sp_int_comb_go(sdata, n, i + 1, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+static void sp_oint_comb_go(sp_IntArray *src, sp_int n, sp_int start, sp_int rem,
+                            sp_oint *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sp_IntArray_oget(src, i);
+      sp_oint_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = start; i <= n - rem; i++) {
+    buf[depth] = sp_IntArray_oget(src, i);
+    sp_oint_comb_go(src, n, i + 1, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+static void sp_int_rcomb_go(const sp_int *sdata, sp_int n, sp_int start, sp_int rem,
+                            sp_int *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_int_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = start; i < n; i++) {
+    buf[depth] = sdata[i];
+    sp_int_rcomb_go(sdata, n, i, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+static void sp_oint_rcomb_go(sp_IntArray *src, sp_int n, sp_int start, sp_int rem,
+                             sp_oint *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = start; i < n; i++) {
+      buf[depth] = sp_IntArray_oget(src, i);
+      sp_oint_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = start; i < n; i++) {
+    buf[depth] = sp_IntArray_oget(src, i);
+    sp_oint_rcomb_go(src, n, i, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+static void sp_int_perm_go(const sp_int *sdata, sp_int n, sp_int rem, uint8_t *used,
+                           sp_int *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      if (used[i]) continue;
+      buf[depth] = sdata[i];
+      sp_int_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = 0; i < n; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    buf[depth] = sdata[i];
+    sp_int_perm_go(sdata, n, rem - 1, used, buf, depth + 1, k, out);
+    used[i] = 0;
+  }
+}
+
+static void sp_oint_perm_go(sp_IntArray *src, sp_int n, sp_int rem, uint8_t *used,
+                            sp_oint *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      if (used[i]) continue;
+      buf[depth] = sp_IntArray_oget(src, i);
+      sp_oint_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = 0; i < n; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    buf[depth] = sp_IntArray_oget(src, i);
+    sp_oint_perm_go(src, n, rem - 1, used, buf, depth + 1, k, out);
+    used[i] = 0;
+  }
+}
+
+static void sp_int_rperm_go(const sp_int *sdata, sp_int n, sp_int rem,
+                            sp_int *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      buf[depth] = sdata[i];
+      sp_int_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = 0; i < n; i++) {
+    buf[depth] = sdata[i];
+    sp_int_rperm_go(sdata, n, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+static void sp_oint_rperm_go(sp_IntArray *src, sp_int n, sp_int rem,
+                             sp_oint *buf, sp_int depth, sp_int k, sp_PtrArray *out) {
+  if (rem == 1) {
+    for (sp_int i = 0; i < n; i++) {
+      buf[depth] = sp_IntArray_oget(src, i);
+      sp_oint_comb_emit(buf, k, out);
+    }
+    return;
+  }
+  for (sp_int i = 0; i < n; i++) {
+    buf[depth] = sp_IntArray_oget(src, i);
+    sp_oint_rperm_go(src, n, rem - 1, buf, depth + 1, k, out);
+  }
+}
+
+sp_PtrArray *sp_IntArray_combination(sp_IntArray *a, sp_int k) {
+  SP_GC_ROOT(a);
+  if (!a || k < 0 || k > a->len) return sp_PtrArray_new();
+  sp_int n = a->len;
+  if (k == 0) {
+    sp_PtrArray *out = sp_PtrArray_new_cap(1); SP_GC_ROOT(out);
+    sp_PtrArray_push(out, sp_IntArray_new());
+    return out;
+  }
+  sp_int est = sp_comb_binom_cap(n, k);
+  sp_PtrArray *out = sp_PtrArray_new_cap(est); SP_GC_ROOT(out);
+  if (!a->nilbits) {
+    sp_int buf_sb[64];
+    sp_int *buf = k <= 64 ? buf_sb : (sp_int *)malloc(sizeof(sp_int) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_int_comb_go(a->data + a->start, n, 0, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  } else {
+    sp_oint buf_sb[64];
+    sp_oint *buf = k <= 64 ? buf_sb : (sp_oint *)malloc(sizeof(sp_oint) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_oint_comb_go(a, n, 0, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  }
+  return out;
+}
+
+sp_PtrArray *sp_IntArray_repeated_combination(sp_IntArray *a, sp_int k) {
+  SP_GC_ROOT(a);
+  if (!a || k < 0) return sp_PtrArray_new();
+  sp_int n = a->len;
+  if (k == 0) {
+    sp_PtrArray *out = sp_PtrArray_new_cap(1); SP_GC_ROOT(out);
+    sp_PtrArray_push(out, sp_IntArray_new());
+    return out;
+  }
+  if (n == 0) return sp_PtrArray_new();
+  if ((uintmax_t)k > SIZE_MAX / sizeof(sp_oint)) sp_oom_die();
+  sp_int est = sp_comb_rcomb_cap(n, k);
+  sp_PtrArray *out = sp_PtrArray_new_cap(est); SP_GC_ROOT(out);
+  if (!a->nilbits) {
+    sp_int buf_sb[64];
+    sp_int *buf = k <= 64 ? buf_sb : (sp_int *)malloc(sizeof(sp_int) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_int_rcomb_go(a->data + a->start, n, 0, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  } else {
+    sp_oint buf_sb[64];
+    sp_oint *buf = k <= 64 ? buf_sb : (sp_oint *)malloc(sizeof(sp_oint) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_oint_rcomb_go(a, n, 0, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  }
+  return out;
+}
+
+sp_PtrArray *sp_IntArray_repeated_permutation(sp_IntArray *a, sp_int k) {
+  SP_GC_ROOT(a);
+  if (!a || k < 0) return sp_PtrArray_new();
+  sp_int n = a->len;
+  if (k == 0) {
+    sp_PtrArray *out = sp_PtrArray_new_cap(1); SP_GC_ROOT(out);
+    sp_PtrArray_push(out, sp_IntArray_new());
+    return out;
+  }
+  if (n == 0) return sp_PtrArray_new();
+  if ((uintmax_t)k > SIZE_MAX / sizeof(sp_oint)) sp_oom_die();
+  sp_int est = sp_comb_rperm_cap(n, k);
+  sp_PtrArray *out = sp_PtrArray_new_cap(est); SP_GC_ROOT(out);
+  if (!a->nilbits) {
+    sp_int buf_sb[64];
+    sp_int *buf = k <= 64 ? buf_sb : (sp_int *)malloc(sizeof(sp_int) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_int_rperm_go(a->data + a->start, n, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  } else {
+    sp_oint buf_sb[64];
+    sp_oint *buf = k <= 64 ? buf_sb : (sp_oint *)malloc(sizeof(sp_oint) * (size_t)k);
+    if (!buf) sp_oom_die();
+    sp_oint_rperm_go(a, n, k, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  }
+  return out;
+}
+
+sp_PtrArray *sp_IntArray_permutation(sp_IntArray *a, sp_int k) {
+  SP_GC_ROOT(a);
+  if (!a || k < 0 || k > a->len) return sp_PtrArray_new();
+  sp_int n = a->len;
+  if (k == 0) {
+    sp_PtrArray *out = sp_PtrArray_new_cap(1); SP_GC_ROOT(out);
+    sp_PtrArray_push(out, sp_IntArray_new());
+    return out;
+  }
+  sp_int est = sp_comb_perm_cap(n, k);
+  sp_PtrArray *out = sp_PtrArray_new_cap(est); SP_GC_ROOT(out);
+  uint8_t used_sb[256];
+  uint8_t *used;
+  if (n <= 256) {
+    memset(used_sb, 0, (size_t)n);
+    used = used_sb;
+  } else {
+    used = (uint8_t *)calloc((size_t)n, 1);
+    if (!used) sp_oom_die();
+  }
+  if (!a->nilbits) {
+    sp_int buf_sb[64];
+    sp_int *buf = k <= 64 ? buf_sb : (sp_int *)malloc(sizeof(sp_int) * (size_t)k);
+    if (!buf) {
+      if (used != used_sb) free(used);
+      sp_oom_die();
+    }
+    sp_int_perm_go(a->data + a->start, n, k, used, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  } else {
+    sp_oint buf_sb[64];
+    sp_oint *buf = k <= 64 ? buf_sb : (sp_oint *)malloc(sizeof(sp_oint) * (size_t)k);
+    if (!buf) {
+      if (used != used_sb) free(used);
+      sp_oom_die();
+    }
+    sp_oint_perm_go(a, n, k, used, buf, 0, k, out);
+    if (buf != buf_sb) free(buf);
+  }
+  if (used != used_sb) free(used);
+  return out;
+}
 sp_RbVal sp_enum_gen_pull(sp_Enumerator *e) {SP_GC_ROOT(e); sp_gc_wb((void*)e);
   if (e->gen == sp_enum_direct_generate && ((sp_EnumDirect *)e->gen_cap)->running) {
     sp_RbVal feed = e->has_feed ? e->feed : sp_box_nil();
@@ -6213,7 +7016,7 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
   }
   {
     unsigned char m = ((const unsigned char *)s)[-1];
-    if (m == 0xfe) {
+    if (m == 0xfe || m == 0xfd) {
       (((sp_str_hdr *)(s - 1)) - 1)->hash = 0;  /* invalidate cached key hash */
       (((sp_str_hdr *)(s - 1)) - 1)->size &= ~SP_STR_SIZE_ASCII7;  /* and the 7-bit answer */
       /* and the character count: an invalid byte changes it, and the
@@ -6222,7 +7025,6 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
       ((char *)s)[i] = (char)(v & 0xff);
       return s;
     }
-    if (m == 0xfd) { sp_str_lcache_drop(s); ((char *)s)[i] = (char)(v & 0xff); return s; }
   }
   char *r = sp_str_alloc((size_t)n);
   memcpy(r, s, (size_t)n);
@@ -8257,18 +9059,42 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
       return sp_box_poly_array(one1);
     }
 #endif
-    struct pollfd *pfs = (struct pollfd *)calloc((size_t)(nfd > 0 ? nfd : 1), sizeof(struct pollfd));
-    if (!pfs) sp_raise_cls("NoMemoryError", "failed to allocate poll set");
+    struct pollfd spfs[64];
+    void *pfs_gc = NULL;
+    SP_GC_ROOT(pfs_gc);
+    struct pollfd *pfs = spfs;
+    if (nfd > 64) {
+      pfs_gc = sp_gc_alloc((size_t)nfd * sizeof(struct pollfd), NULL, NULL);
+      if (!pfs_gc) sp_raise_cls("NoMemoryError", "failed to allocate poll set");
+      pfs = (struct pollfd *)pfs_gc;
+    }
+    int has_dup[2] = { 0, 0 };
+    int max_grp_fd[2] = { -1, -1 };
     sp_int k = 0;
     for (int g = 0; g < 2; g++) {
       sp_int n = src[g] ? src[g]->len : 0;
+      uint64_t seen[64];
+      int track_dup = (n > 1);
+      if (track_dup) memset(seen, 0, sizeof(seen));
       for (sp_int i = 0; i < n; i++) {
         sp_File *f = sp_select_io_of(src[g]->data[i]);
-        if (!f || !f->fp || f->closed) { free(pfs); sp_io_raise_closed(); }
-        pfs[k].fd = fileno(f->fp);
+        if (!f || !f->fp || f->closed) sp_io_raise_closed();
+        int fd = fileno(f->fp);
+        pfs[k].fd = fd;
         pfs[k].events = (short)(g == 0 ? POLLIN : POLLOUT);
         pfs[k].revents = 0;
         k++;
+        if (track_dup) {
+          if (fd >= 0 && fd < 4096) {
+            uint64_t bit = (uint64_t)1u << (fd & 63);
+            if (seen[fd >> 6] & bit) has_dup[g] = 1;
+            else seen[fd >> 6] |= bit;
+            if (fd > max_grp_fd[g]) max_grp_fd[g] = fd;
+          } else {
+            has_dup[g] = 1;
+            if (fd > max_grp_fd[g]) max_grp_fd[g] = fd;
+          }
+        }
       }
     }
     int pn;
@@ -8279,19 +9105,23 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
        meanwhile. A poll here sat in the kernel on the worker, which capped a
        server's connections at SPINEL_WORKERS and, since a worker in a syscall
        never reaches a safepoint, held up every collection for as long as the
-       wait lasted -- forever, on two quiet sockets (#4528). The readiness
-       itself is read back by a zero-timeout poll: what is ready right now. */
+       wait lasted -- forever, on two quiet sockets (#4528). First try a
+       zero-timeout poll so already-ready sets avoid parking altogether. */
     if (nfd > 1 && ms != 0) {
       extern int sp_sched_wait_io_set(struct pollfd *set, int n, double timeout_s);
-      double until = timeout < 0.0 ? 0.0 : sp_io_now() + timeout;
-      for (;;) {
-        double left = timeout < 0.0 ? -1.0 : until - sp_io_now();
-        if (timeout >= 0.0 && left < 0.0) left = 0.0;
-        if (!sp_sched_wait_io_set(pfs, (int)nfd, left)) { pn = 0; break; }
-        do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
-        if (pn != 0) break;   /* ready (or an error to report): read back below */
-        if (timeout >= 0.0 && sp_io_now() >= until) break;   /* woken at the deadline */
+      do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
+      if (pn == 0) {
+        double until = timeout < 0.0 ? 0.0 : sp_io_now() + timeout;
+        for (;;) {
+          double left = timeout < 0.0 ? -1.0 : until - sp_io_now();
+          if (timeout >= 0.0 && left < 0.0) left = 0.0;
+          if (!sp_sched_wait_io_set(pfs, (int)nfd, left)) { pn = 0; break; }
+          do { pn = SP_SIG_BLOCKING(poll(pfs, (nfds_t)nfd, 0)); } while (pn < 0 && errno == EINTR);
+          if (pn != 0) break;   /* ready (or an error to report): read back below */
+          if (timeout >= 0.0 && sp_io_now() >= until) break;   /* woken at the deadline */
+        }
       }
+      if (pn < 0) sp_raise_cls("IOError", "select failed");
     }
     else
 #endif
@@ -8299,43 +9129,61 @@ static sp_RbVal sp_io_select_pass(sp_PolyArray *rd, sp_PolyArray *wr, sp_PolyArr
       pn = sp_io_poll_timed(pfs, (nfds_t)nfd, timeout, until_out);
       if (pn < 0) {
         int eintr = errno == EINTR;
-        free(pfs);
         if (!eintr) sp_raise_cls("IOError", "select failed");
         *intr = 1;
         return sp_box_nil();
       }
     }
-    if (pn == 0 && !pending) { free(pfs); return sp_box_nil(); }
-    /* Read back by DESCRIPTOR, not by entry. One IO can appear twice in a call
-       -- a wrapper answering #to_io beside the IO itself -- and then two
-       entries carry the same fd. Linux sets revents on both; macOS sets it on
-       one, so an entry-wise readback dropped the other and answered a shorter
-       array there than here (CRuby answers both).
-       The ready descriptors are collected once, and only an entry that came
-       back with nothing consults them -- so a call where nothing is ready
-       (the common one, and the one a server makes in a loop) does no scanning
-       at all, and neither does one where everything is. */
-    int *hot = (int *)malloc(sizeof(int) * (size_t)(nfd > 0 ? nfd : 1));
-    sp_int nhot = 0;
-    if (hot) for (sp_int i = 0; i < nfd; i++) if (pfs[i].revents) hot[nhot++] = pfs[i].fd;
+    if (pn == 0 && !pending) return sp_box_nil();
+    /* Read back per group (POLLIN vs POLLOUT): one IO can appear twice in a
+       group (e.g. a #to_io wrapper beside the IO itself), and macOS sets
+       revents on only one entry. Track duplicates per group so a POLLOUT on fd
+       in wr never marks fd ready in rd, while keeping the common unique-fd
+       case strictly O(N) with zero allocation. */
     sp_PolyArray *out2 = sp_PolyArray_new();
     SP_GC_ROOT(out2);
     sp_int base = 0;
     for (int g = 0; g < 3; g++) {
       sp_PolyArray *part = sp_PolyArray_new();
+      sp_PolyArray_push(out2, sp_box_poly_array(part));
       sp_int n = (g < 2 && src[g]) ? src[g]->len : 0;
-      for (sp_int i = 0; i < n; i++) {
-        int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
-        if (!ready && hot)
-          for (sp_int h = 0; h < nhot && !ready; h++)
-            if (hot[h] == pfs[base + i].fd) ready = 1;
-        if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+      if (g < 2 && has_dup[g] && n > 1) {
+        if (max_grp_fd[g] < 4096) {
+          uint64_t ready_bits[64];
+          memset(ready_bits, 0, sizeof(ready_bits));
+          for (sp_int i = 0; i < n; i++) {
+            if (pfs[base + i].revents) {
+              int fd = pfs[base + i].fd;
+              if (fd >= 0 && fd < 4096) ready_bits[fd >> 6] |= (uint64_t)1u << (fd & 63);
+            }
+          }
+          for (sp_int i = 0; i < n; i++) {
+            int fd = pfs[base + i].fd;
+            int ready = pfs[base + i].revents != 0 ||
+                        (fd >= 0 && fd < 4096 && (ready_bits[fd >> 6] & ((uint64_t)1u << (fd & 63)))) ||
+                        (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+            if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+          }
+        } else {
+          for (sp_int i = 0; i < n; i++) {
+            int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+            if (!ready) {
+              int fd = pfs[base + i].fd;
+              for (sp_int j = 0; j < n; j++) {
+                if (pfs[base + j].revents && pfs[base + j].fd == fd) { ready = 1; break; }
+              }
+            }
+            if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+          }
+        }
+      } else {
+        for (sp_int i = 0; i < n; i++) {
+          int ready = pfs[base + i].revents != 0 || (g == 0 && pending && sp_select_pending(src[g]->data[i]));
+          if (ready) sp_PolyArray_push(part, src[g]->data[i]);
+        }
       }
       base += n;
-      sp_PolyArray_push(out2, sp_box_poly_array(part));
     }
-    free(hot);
-    free(pfs);
     return sp_box_poly_array(out2);
   }
   fd_set sets[3];
@@ -8669,6 +9517,49 @@ void sp_marv_raise(const char *cls, const char *msg) {SP_GC_ROOT_STR(msg); sp_ra
    relocated from spinel_rt.h. 0 optcarrot uses. ---- */
 #include "sp_exc.h"
 
+static inline int sp_bytes_non_ascii(const char *p, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    if ((unsigned char)p[i] >= 0x80) return 1;
+  return 0;
+}
+
+static inline uint64_t sp_bytes_fnv1a(const char *m, size_t mlen, int m_bin, int *saw_high) {
+  uint64_t hk = 14695981039346656037ULL;
+  int hi = 0;
+  for (size_t i = 0; i < mlen; i++) {
+    unsigned char c = (unsigned char)m[i];
+    hi |= (c >= 0x80);
+    hk ^= c;
+    hk *= 1099511628211ULL;
+  }
+  if (hi && m_bin) hk ^= 0x9e3779b97f4a7c15ULL;
+  if (!hk) hk = 1;
+  *saw_high = hi;
+  return hk;
+}
+
+static inline const char *re_gsub_str_hash_lookup(sp_StrStrHash *h, const char *m, size_t mlen, int m_bin) {
+  if (!h) return &("\xff" "")[1];
+  sp_strelem res = h->default_v;
+  if (h->len > 0 && h->keys) {
+    int hi = 0;
+    uint64_t hk = sp_bytes_fnv1a(m, mlen, m_bin, &hi);
+    sp_int idx = (sp_int)(hk & (uint64_t)h->mask);
+    while (h->keys[idx]) {
+      const char *sk = h->keys[idx];
+      if (sp_str_byte_len(sk) == mlen && (mlen == 0 || memcmp(sk, m, mlen) == 0)) {
+        if (!hi || (sp_str_is_binary(sk) ? 1 : 0) == m_bin) {
+          res = h->vals[idx];
+          break;
+        }
+      }
+      idx = (idx + 1) & h->mask;
+    }
+  }
+  const char *s = SP_SEB(res);
+  return s ? s : &("\xff" "")[1];
+}
+
 /* String#gsub(regex, hash) -- per-match hash lookup form. CRuby's
  * semantics: each matched substring is looked up as a key in the
  * hash; the value (if present) is the replacement, otherwise the
@@ -8677,65 +9568,91 @@ void sp_marv_raise(const char *cls, const char *msg) {SP_GC_ROOT_STR(msg); sp_ra
 static const char *re_gsub_hash(mrb_regexp_pattern *pat, const char *str, sp_StrStrHash *h, sp_PolyPolyHash *ph) {SP_GC_ROOT_STR(str);SP_GC_ROOT(h);SP_GC_ROOT(ph);
   sp_re_check_subject(str);
   int64_t slen = (int64_t)sp_str_byte_len(str);
- /* malloc scratch (realloc-safe); exact-sized string emitted below. */
+  const int str_bin = sp_str_is_binary(str) ? 1 : 0;
+  /* malloc scratch (realloc-safe); exact-sized string emitted below. */
   /* a short subject (an attribute being escaped, the common call) builds on
      the stack: the malloc was one of the two a page render made per escape */
   char out_sb[512];
   size_t cap = (slen * 2) + 64; char *out = cap <= sizeof out_sb ? out_sb : (char *)malloc(cap); size_t olen = 0;
-  int st = sp_str_is_binary(str) ? 1 : 0;   /* the encoding so far, by the rule of String#+ (sp_str_enc_step) */
+  int st = str_bin;   /* the encoding so far, by the rule of String#+ (sp_str_enc_step) */
+  size_t enc_scanned = 0;
+  int out_non_ascii = 0;
+  int matched = 0;
   int64_t pos = 0; int caps[64];
   int lastcaps[64], lastn = 0;   /* the last match, for `$~` */
   #define GSH_GROW(need) do { size_t _nc = (need); \
     if (out == out_sb) { char *_o = (char *)malloc(_nc); memcpy(_o, out, olen); out = _o; } \
     else out = (char *)realloc(out, _nc); \
     cap = _nc; } while (0)
+  #define GSH_ENC_STEP(part, plen, pbin) do { \
+    int _pb = (pbin); size_t _pl = (plen); \
+    if (SP_UNLIKELY(_pb != st && _pl > 0)) { \
+      if (sp_bytes_non_ascii((part), _pl)) { \
+        if (!out_non_ascii && enc_scanned < olen) { \
+          out_non_ascii = sp_bytes_non_ascii(out + enc_scanned, olen - enc_scanned); \
+          enc_scanned = olen; \
+        } \
+        if (out_non_ascii) { \
+          if (out != out_sb) free(out); \
+          sp_str_enc_incompatible(st); \
+        } \
+        st = _pb; \
+        out_non_ascii = 1; \
+        enc_scanned = olen + _pl; \
+      } \
+    } \
+  } while (0)
   while (pos <= slen) {
     int n = spinel_re_exec(pat, str, slen, pos, caps, 64, 0);
     if (n <= 0 || caps[0] < 0) break;
+    matched = 1;
     if (sp_re_track_last) { lastn = n > 64 ? 64 : n; memcpy(lastcaps, caps, sizeof(int) * (size_t)lastn); }
-    size_t before = caps[0] - pos;
-    int mlen = caps[1] - caps[0];
-    /* Lay a 0xff (rodata-literal) marker byte right before the transient key
-       so sp_str_hash's s[-1] read is in-bounds and routes to the plain
-       (non-caching) path -- this buffer has no sp_str_hdr to cache into. */
-    char keybuf[65]; keybuf[0] = (char)0xff;
-    char *kbuf = mlen + 1 < (int)sizeof(keybuf) ? keybuf : (char *)malloc(mlen + 2);
-    if (kbuf != keybuf) kbuf[0] = (char)0xff;
-    char *key = kbuf + 1;
-    memcpy(key, str + caps[0], mlen);
-    key[mlen] = 0;
-    /* A miss takes the hash's DEFAULT, not the empty string: CRuby looks the
-       match up with #[], so `Hash.new("?")` substitutes "?" (#3555). The
-       default is nil for a plain hash, which renders empty as before. A Hash
-       of any keys is read with its #[] on the match as a String, so a default
-       proc runs and may store it. */
-    const char *rep = ph ? sp_PolyPolyHash_repl(ph, sp_str_from_bytes(key, (size_t)mlen))
-                         : sp_StrStrHash_get(h, memchr(key, 0, (size_t)mlen) ? sp_str_from_bytes(key, (size_t)mlen) : key);
+    size_t before = (size_t)(caps[0] - pos);
+    size_t mlen = (size_t)(caps[1] - caps[0]);
+    const char *rep = ph ? sp_PolyPolyHash_repl_bytes(ph, str + caps[0], mlen, str_bin)
+                         : re_gsub_str_hash_lookup(h, str + caps[0], mlen, str_bin);
     if (!rep) rep = &("\xff" "")[1];
     size_t rlen = sp_str_byte_len(rep);
     if (olen + before + rlen >= cap) GSH_GROW(((olen + before + rlen) * 2) + 64);
-    memcpy(out + olen, str + pos, before); olen += before;
-    if (st != 1) st = sp_str_enc_step(st, out, olen, rep, rlen, sp_str_is_binary(rep));
-    memcpy(out + olen, rep, rlen); olen += rlen;
-    if (kbuf != keybuf) free(kbuf);
+    if (before > 0) {
+      GSH_ENC_STEP(str + pos, before, str_bin);
+      memcpy(out + olen, str + pos, before);
+      olen += before;
+    }
+    if (rlen > 0) {
+      GSH_ENC_STEP(rep, rlen, sp_str_is_binary(rep) ? 1 : 0);
+      memcpy(out + olen, rep, rlen);
+      olen += rlen;
+    }
     if (caps[0] == caps[1]) {
- /* Zero-width match: keep the source char at this position and step
-    past it (see sp_re_gsub for the rationale). */
+      /* Zero-width match: keep the source char at this position and step
+         past it (see sp_re_gsub for the rationale). */
       if (caps[1] < slen) {
         if (olen + 1 >= cap) GSH_GROW((olen * 2) + 64);
+        GSH_ENC_STEP(str + caps[1], 1, str_bin);
         out[olen++] = str[caps[1]];
       }
       pos = caps[1] + 1;
-    }
-else {
+    } else {
       pos = caps[1];
     }
   }
-  if (pos < slen) {
-    size_t rest = slen - pos;
-    if (olen + rest >= cap) GSH_GROW(olen + rest + 1);
-    memcpy(out + olen, str + pos, rest); olen += rest;
+  if (!matched) {
+    if (out != out_sb) free(out);
+    if (sp_re_track_last) sp_re_set_last_match(pat, str, lastcaps, 0);
+    char *res = sp_str_alloc((size_t)slen);
+    if (slen > 0) memcpy(res, str, (size_t)slen);
+    if (st == 1) sp_str_mark_binary(res);
+    return res;
   }
+  if (pos < slen) {
+    size_t rest = (size_t)(slen - pos);
+    if (olen + rest >= cap) GSH_GROW(olen + rest + 1);
+    GSH_ENC_STEP(str + pos, rest, str_bin);
+    memcpy(out + olen, str + pos, rest);
+    olen += rest;
+  }
+  #undef GSH_ENC_STEP
   #undef GSH_GROW
   if (sp_re_track_last) sp_re_set_last_match(pat, str, lastcaps, lastn);
   char *res = sp_str_alloc(olen);
@@ -8758,33 +9675,25 @@ static const char *re_sub_hash(mrb_regexp_pattern *pat, const char *str, sp_StrS
   int caps[64];
   int n = spinel_re_exec(pat, str, slen, 0, caps, 64, 0);
   if (n <= 0 || caps[0] < 0) { if (sp_re_track_last) sp_re_clear_last_match(); return str; }
-  int mlen = caps[1] - caps[0];
-  /* 0xff marker before the transient key: keeps sp_str_hash's s[-1] read
-     in-bounds and on the non-caching path (no sp_str_hdr behind this buffer). */
-  char keybuf[65]; keybuf[0] = (char)0xff;
-  char *kbuf = mlen + 1 < (int)sizeof(keybuf) ? keybuf : (char *)malloc(mlen + 2);
-  if (kbuf != keybuf) kbuf[0] = (char)0xff;
-  char *key = kbuf + 1;
-  memcpy(key, str + caps[0], mlen);
-  key[mlen] = 0;
+  size_t mlen = (size_t)(caps[1] - caps[0]);
+  int str_bin = sp_str_is_binary(str) ? 1 : 0;
   /* a missing key answers the hash's DEFAULT, which is what Hash.new("?")
      exists for; hard-coding "" dropped it (#3824) */
-  const char *rep = ph ? sp_PolyPolyHash_repl(ph, sp_str_from_bytes(key, (size_t)mlen))
-                  : h ? sp_StrStrHash_get(h, memchr(key, 0, (size_t)mlen) ? sp_str_from_bytes(key, (size_t)mlen) : key) : &("\xff" "")[1];
+  const char *rep = ph ? sp_PolyPolyHash_repl_bytes(ph, str + caps[0], mlen, str_bin)
+                       : re_gsub_str_hash_lookup(h, str + caps[0], mlen, str_bin);
   if (!rep) rep = &("\xff" "")[1];
   /* a value's to_s is a new String, held across the allocations below */
   SP_GC_ROOT_STR(rep);
   size_t rlen = sp_str_byte_len(rep);
-  size_t rest = slen - caps[1];
-  size_t total = caps[0] + rlen + rest;
+  size_t rest = (size_t)(slen - caps[1]);
+  size_t total = (size_t)caps[0] + rlen + rest;
   if (sp_re_track_last) sp_re_set_last_match(pat, str, caps, n);
   char *out = sp_str_alloc_raw(total + 1);
-  memcpy(out, str, caps[0]);
+  memcpy(out, str, (size_t)caps[0]);
   memcpy(out + caps[0], rep, rlen);
   memcpy(out + caps[0] + rlen, str + caps[1], rest);
   out[total] = 0;
   sp_str_set_len(out, total);
-  if (kbuf != keybuf) free(kbuf);
   return sp_str_bin_cat_like(str, rep, out);   /* as the receiver + the replacement, as sp_re_sub's */
 }
 const char *sp_re_sub_str_str_hash(mrb_regexp_pattern *pat, const char *str, sp_StrStrHash *h) {

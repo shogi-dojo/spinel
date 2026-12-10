@@ -1109,12 +1109,13 @@ static int conv_dflt_reads_local(Compiler *c, int node) {
   if (node < 0) return 0;
   NodeKind k = nt_kind(c->nt, node);
   if (k == NK_LocalVariableReadNode || k == NK_YieldNode) return 1;
-  const SpNode *nd = &c->nt->nodes[node];
   for (int i = 0, _nr = nt_num_refs(c->nt, node); i < _nr; i++)
     if (conv_dflt_reads_local(c, nt_ref_at(c->nt, node, i))) return 1;
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++)
-      if (conv_dflt_reads_local(c, nd->a[i].ids[j])) return 1;
+  for (int i = 0, _na = nt_num_arrs(c->nt, node); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(c->nt, node, i, &_an);
+    for (int j = 0; j < _an; j++)
+      if (conv_dflt_reads_local(c, _ids[j])) return 1;
+  }
   return 0;
 }
 
@@ -1638,6 +1639,19 @@ static void emit_int_expr_ex(Compiler *c, int node, int strict, Buf *b) {
     emit_oint_expr(c, node, TY_INT, b);
     buf_puts(b, ")");
     return;
+  }
+  /* A builtin value of another class (a Mutex) in a builtin class's arm of a
+     call split on a boxed class value: the arm runs only when the value is
+     that class, and there CRuby raises the TypeError the boxed conversion
+     names, where the arm runs, rather than the program being refused */
+  if (strict && conv_arg_of_cvb_arm(c, node) && repr_of(c, node).kind != RK_BOXED) {
+    TyKind ft = store_value_kind(c, node);
+    if (ft != TY_INT && ft != TY_UNKNOWN && ft != TY_VOID && !ty_is_object(ft)) {
+      buf_puts(b, "sp_poly_arg_int_chk(");
+      emit_boxed(c, node, b);
+      buf_puts(b, ")");
+      return;
+    }
   }
   Buf tmp; memset(&tmp, 0, sizeof tmp);
   emit_expr(c, node, &tmp);
@@ -9121,9 +9135,19 @@ static int proc_does_nonlocal_return(Compiler *c, int create) {
      poly receiver's dispatch materializes it) leaves the home frame just like
      an explicit proc literal, so a `return` in it is non-local too. An inlined
      block's `return` is the method's own and never reaches here. */
+  /* (asked as a pure read: the analysis re-derives the receiver's type,
+     and recorded, its answer replaced the boxed view of a dispatch the call
+     is re-entered under -- a receiver of a class whose subclass alone
+     answers the name -- and the arm cast the boxed temp as a pointer) */
   { int lblk = nt_ref(c->nt, create, "block");
     NodeKind lbk = nt_kind(c->nt, lblk);
-    if (lbk == NK_BlockNode && a_block_is_lifted(c, create))
+    int lifted = 0;
+    if (lbk == NK_BlockNode) {
+      an_pure_read_begin();
+      lifted = a_block_is_lifted(c, create);
+      an_pure_read_end();
+    }
+    if (lifted)
       return proc_body_has_return(c, nt_ref(c->nt, lblk, "body"));
     /* So does a boxed receiver's `each { }` whose block also runs as a proc
        beside its inline walk, for a collector's Enumerator the value may be
@@ -22397,10 +22421,11 @@ static int scope_types_unseen(Compiler *c, int si) {
 static void scan_mark_subtree(const NodeTable *nt, int root, unsigned char *m, int depth) {
   if (root < 0 || root >= nt->count || depth > 200 || m[root]) return;
   m[root] = 1;
-  const SpNode *nd = &nt->nodes[root];
   for (int i = 0, _nr = nt_num_refs(nt, root); i < _nr; i++) scan_mark_subtree(nt, nt_ref_at(nt, root, i), m, depth + 1);
-  for (int i = 0; i < nd->na; i++)
-    for (int j = 0; j < nd->a[i].n; j++) scan_mark_subtree(nt, nd->a[i].ids[j], m, depth + 1);
+  for (int i = 0, _na = nt_num_arrs(nt, root); i < _na; i++) {
+    int _an = 0; const int *_ids = nt_arr_at(nt, root, i, &_an);
+    for (int j = 0; j < _an; j++) scan_mark_subtree(nt, _ids[j], m, depth + 1);
+  }
 }
 /* ...nor do the arguments of the FFI and native-binding directives, which
    the analysis reads and no code evaluates (`ffi_func :f, [:int], :int`),

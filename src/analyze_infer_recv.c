@@ -2071,7 +2071,11 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
     };
     const AnPolyRule *rr = an_poly_rule_find(c, AN_POLY_RE_RULES, name, argc, argv, has_blk);
     if (rr) {
-      if (poly_recv_cls_method_owns(c, id, name)) {
+      /* (the emission's twin: a Class value the receiver may hold answers by
+         its class method of the name, which the general dispatch arms also
+         where a class of the program gives the name an instance arm) */
+      if (poly_recv_cls_method_owns(c, id, name) ||
+          (cplan_boxed_own_arm(c, name, argc) && cplan_boxed_cmethod(c, id, name))) {
         if (cls_fact_may_hold_builtin(c, recv, CORE_REGEXP)) { *out = TY_POLY; return 1; }
       } else {
         *out = rr->ret; return 1;
@@ -2446,13 +2450,16 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
     if (pr2) { *out = pr2->ret; return 1; }
   }
   /* Time accessors on a poly value (#3311), declined when any class exposes a
-     reader of the name (e.g. Struct member `day`, #3239). */
+     reader of the name (e.g. Struct member `day`, #3239): the call is that
+     reader's then. The builtin's own answer (an_builtin_answer, which a
+     dispatch's default arm asks for a Time beside the reader's class) is the
+     Integer still. */
   if (recv >= 0 && rt == TY_POLY && argc == 0 && !has_blk &&
       !an_user_recv_defines_method(c, name) &&
       (sp_streq(name, "year") || sp_streq(name, "mon") || sp_streq(name, "month") ||
        sp_streq(name, "mday") || sp_streq(name, "day") || sp_streq(name, "hour") ||
        sp_streq(name, "sec") || sp_streq(name, "wday") || sp_streq(name, "yday"))) {
-    if (!comp_name_reader_any(c, name)) { *out = TY_INT; return 1; }
+    if (an_builtin_only_p() || !comp_name_reader_any(c, name)) { *out = TY_INT; return 1; }
   }
   /* Data#with on a poly value (a Data read out of a container) returns a new
      Data instance, boxed poly (#2890). */

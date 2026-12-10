@@ -17905,6 +17905,66 @@ void elab_place_path(Compiler *c, int node, int path, const ElabPos *pos) {
        x = nt_kind(nt, x) == NK_ConstantPathNode ? nt_ref(nt, x, "parent") : -1)
     lr_place(r, x, &q);
 }
+/* The path headers whose namespace is a constant holding a value the
+   record does not follow (elab_header_entity), each once */
+typedef struct { int node, write; char *ns, *leaf; } ElabUnplacedHdr;
+static ElabUnplacedHdr *g_unplaced_hdr; static int g_nunplaced_hdr, g_cunplaced_hdr;
+static void elab_unplaced_header_note(int node, const char *ns, const char *leaf, int write) {
+  for (int i = 0; i < g_nunplaced_hdr; i++) if (g_unplaced_hdr[i].node == node) return;
+  if (g_nunplaced_hdr == g_cunplaced_hdr) {
+    g_cunplaced_hdr = g_cunplaced_hdr ? 2 * g_cunplaced_hdr : 8;
+    g_unplaced_hdr = sp_xrealloc(g_unplaced_hdr, sizeof *g_unplaced_hdr * (size_t)g_cunplaced_hdr);
+  }
+  g_unplaced_hdr[g_nunplaced_hdr++] = (ElabUnplacedHdr){ node, write, sp_xstrdup(ns), sp_xstrdup(leaf) };
+}
+/* After the walk, once the classes have their names: a header of
+   elab_unplaced_header_note opened its leaf where only the namespace
+   constant's reads find it. A read of the leaf through another namespace
+   no class of the program is at (`Widget::Leaf`, the class the value is),
+   or a reflective ask of the leaf by name on another receiver
+   (`Widget.const_defined?(:Leaf)`), would answer as if the header had not
+   run, where CRuby finds the class: the header is refused where it stands */
+void elab_unplaced_headers_check(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  for (int i = 0; i < g_nunplaced_hdr; i++) {
+    ElabUnplacedHdr *u = &g_unplaced_hdr[i];
+    int bad = -1;
+    NT_FOREACH_KIND(nt, NK_ConstantPathNode, cp) {
+      if (bad >= 0) break;
+      const char *ln = lr_written_name(nt, cp);
+      int p = nt_ref(nt, cp, "parent");
+      if (!ln || p < 0 || !sp_streq(ln, u->leaf)) continue;
+      if (nt_kind(nt, p) == NK_ConstantReadNode && sp_streq(nt_str(nt, p, "name"), u->ns)) continue;
+      char path[512] = "";
+      const_path_written(nt, cp, path, sizeof path);
+      if (path[0] && comp_class_at_ruby_path(c, path) < 0) bad = cp;
+    }
+    NT_FOREACH_KIND(nt, NK_CallNode, cl) {
+      if (bad >= 0) break;
+      const char *nm = nt_str(nt, cl, "name");
+      if (!nm || !(sp_streq(nm, "const_defined?") || sp_streq(nm, "const_get") || sp_streq(nm, "const_source_location"))) continue;
+      int rv = nt_ref(nt, cl, "receiver");
+      if (rv >= 0 && nt_kind(nt, rv) == NK_ConstantReadNode && sp_streq(nt_str(nt, rv, "name"), u->ns)) continue;
+      int ac = 0; const int *av = nt_call_args(nt, cl, &ac);
+      if (ac < 1) continue;
+      NodeKind ak = nt_kind(nt, av[0]);
+      const char *an = ak == NK_SymbolNode ? nt_str(nt, av[0], "value")
+                     : ak == NK_StringNode ? nt_str(nt, av[0], "content") : NULL;
+      if (an && sp_streq(an, u->leaf)) bad = cl;
+    }
+    if (bad >= 0) {
+      char msg[640];
+      snprintf(msg, sizeof msg,
+               "`%s %s::%s`: the compiler does not resolve the value %s holds (written at line %d) to a class "
+               "or module, and line %d reads %s through another namespace; write the namespace's own name",
+               nt_kind(nt, u->node) == NK_ModuleNode ? "module" : "class", u->ns, u->leaf, u->ns,
+               (int)nt_int(nt, u->write, "node_line", 0), (int)nt_int(nt, bad, "node_line", 0), u->leaf);
+      unsupported_feature(c, u->node, msg);
+    }
+  }
+  for (int i = 0; i < g_nunplaced_hdr; i++) { free(g_unplaced_hdr[i].ns); free(g_unplaced_hdr[i].leaf); }
+  free(g_unplaced_hdr); g_unplaced_hdr = NULL; g_nunplaced_hdr = g_cunplaced_hdr = 0;
+}
 int elab_header_entity(Compiler *c, int node, const ElabPos *pos) {
   LoadRecord *r = c->lrec;
   const NodeTable *nt = c->nt;
@@ -17929,6 +17989,20 @@ int elab_header_entity(Compiler *c, int node, const ElabPos *pos) {
   if (h->owner < LR_MAIN && par >= 0) h->owner = lr_class_by_written_path_at(c, NULL, par, -1);
   nt_work_step("elab_header_owner", ow);
   if (h->owner < LR_MAIN) h->owner = LR_UNKNOWN_CLASS;
+  /* A namespace that is a constant the program writes a value to that the
+     record does not follow to a class (`Holder = [Widget].first; module
+     Holder::Leaf`): the header opens Leaf in whatever class the value is,
+     which nothing here can name. Reads through Holder answer for the class
+     the header opens; a read through the real owner does not
+     (elab_unplaced_headers_check, after the walk) */
+  if (h->owner == LR_UNKNOWN_CLASS && par >= 0 && nt_kind(nt, par) == NK_ConstantReadNode && !lr_root_read(nt, par)) {
+    const char *pnm = lr_written_name(nt, par);
+    const LrDef *pd = NULL;
+    int at = lr_anchor(c, par);
+    if (pnm && h->leaf && lr_const_at(c, at, pnm, elab_point_of(c, at), &pd, LR_KEY_CONST) == ELAB_YES &&
+        pd && pd->node >= 0 && nt_kind(nt, pd->node) == NK_ConstantWriteNode)
+      elab_unplaced_header_note(node, pnm, h->leaf, pd->node);
+  }
   if ((int)(h - r->hdr) < r->hdr_ol_done) r->hdr_ol_done = -1;
   const LrDef *d = NULL;
   h->verdict = lr_entity_own_at(c, h->owner, h->leaf, elab_point_of(c, node), &d);
@@ -18631,13 +18705,46 @@ static int lr_hook_plain_extend(Compiler *c, int s, const char *param, int cls, 
    one ahead of every included hook), are answered; the ones after such a
    statement stay conditions, as do the guards of a hook a statement fires
    among other modules' (`include A, B`: B's hook runs first). */
-static void lr_hook_guard_fold_stmt(Compiler *c, int s, const char *param, int cls, LoadPoint p) {
+static void lr_hook_guard_fold_stmt(Compiler *c, int s, const char *param, int cls, int mod, LoadPoint p) {
   NodeTable *nt = (NodeTable *)c->nt;
   NodeKind k = nt_kind(nt, s);
   if (!nt_is_cond_kind(k)) return;
   int e = nt_ref(nt, s, "predicate");
   if (e < 0 || nt_kind(nt, e) != NK_CallNode || nt_ref(nt, e, "block") >= 0) return;
   const char *nm = nt_str(nt, e, "name");
+  /* `const_defined?(:LITERAL)` on self (the hook's own module, mod): the module
+     either declares the nested constant or not, decided here from the record.
+     Present, the predicate becomes the literal, which the walk reads as no
+     condition (nt_pred_const), so the mixin under the guard surely runs and is
+     spliced; absent as a nested class it is left a condition (the name may be a
+     non-class constant the record does not hold at this point), which drops the
+     mixin as CRuby's false does. Only a literal name, receiver self or implicit,
+     the default inherit. The guard ActiveSupport::Concern installs its class
+     methods behind: `base.extend ClassMethods if const_defined?(:ClassMethods)`
+     (the self-relative `self::ClassMethods` / `const_get` argument forms the
+     real hook uses are a separate constant-resolution limit, left as is). */
+  if (nm && sp_streq(nm, "const_defined?")) {
+    int cr = nt_ref(nt, e, "receiver");
+    if (cr >= 0 && nt_kind(nt, cr) != NK_SelfNode) return;
+    int cac; const int *cav = nt_call_args(nt, e, &cac);
+    if (!cav || cac < 1 || cac > 2 || (cac == 2 && nt_kind(nt, cav[1]) != NK_TrueNode)) return;
+    const char *cn = nt_kind(nt, cav[0]) == NK_SymbolNode ? nt_str(nt, cav[0], "value") :
+                     nt_kind(nt, cav[0]) == NK_StringNode ? nt_str(nt, cav[0], "content") : NULL;
+    if (!cn || mod < 0 || mod >= c->nclasses) return;
+    /* the module directly declares the name as a nested class/module: a class
+       enclosed by mod whose Ruby name's last segment is the constant. A
+       non-class constant, or one only an ancestor holds, is not read here and
+       leaves the condition, so its mixin is dropped as CRuby's false does. */
+    for (int k = 0; k < c->nclasses; k++) {
+      if (c->classes[k].enclosing_class != mod) continue;
+      const char *rn = class_ruby_name(c, k);
+      if (!rn) continue;
+      const char *leaf = strrchr(rn, ':');
+      leaf = leaf ? leaf + 1 : rn;
+      if (sp_streq(leaf, cn)) { nt_node_reset(nt, e, "TrueNode"); break; }
+    }
+    return;
+  }
   int pub = nm && sp_streq(nm, "public_method_defined?");
   if (!nm || (!pub && !sp_streq(nm, "method_defined?"))) return;
   int r = nt_ref(nt, e, "receiver");
@@ -18662,13 +18769,13 @@ static void lr_hook_guard_fold_stmt(Compiler *c, int s, const char *param, int c
   nt_node_reset(nt, e, ans ? "TrueNode" : "FalseNode");
 }
 
-static void lr_hook_guard_fold(Compiler *c, int body, const char *param, int cls, LoadPoint p) {
+static void lr_hook_guard_fold(Compiler *c, int body, const char *param, int cls, int mod, LoadPoint p) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n = 0, one = body;
   const int *st = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
   if (!st) { st = &one; n = body >= 0; }
   for (int i = 0; i < n; i++) {
-    lr_hook_guard_fold_stmt(c, st[i], param, cls, p);
+    lr_hook_guard_fold_stmt(c, st[i], param, cls, mod, p);
     /* (a statement that calls anything may have changed the class's table:
        the guards after it ask of a class the record does not show; an
        extend of modules whose extended hook is not live has not) */
@@ -19178,7 +19285,7 @@ static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Loa
   /* (the guards of a hook that follows a feature hook's body ask of a class
      that body has changed since p: left as conditions) */
   if (!feat && !r->feat.spliced && target_cls >= 0 && mv && mn == 1 && nt_kind(nt, mv[0]) != NK_SplatNode)
-    lr_hook_guard_fold(c, clone, param, target_cls, p);
+    lr_hook_guard_fold(c, clone, param, target_cls, v->mod, p);
   if (feat) {
     if (nt_kind(nt, clone) != NK_StatementsNode) {   /* (a lone expression: a list of it) */
       int l = lr_made(nt, clone, "StatementsNode");
