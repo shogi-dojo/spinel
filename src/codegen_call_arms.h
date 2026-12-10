@@ -46,7 +46,6 @@ void emit_class_value_cvars(Compiler *c, const char *cv, Buf *b);
 int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_root_reopen_call(Compiler *c, int id, Buf *b, const NodeTable *nt, int recv, int ci, int mi);
 int emit_vis_refusal_guard(Compiler *c, int id, Buf *b);   /* the refusal of a call a visibility cell guards, where the cell says private (cplan_guard_closed) */
-int emit_vis_refusal_guard_vis(Compiler *c, int id, int vis, Buf *b);
 /* The test of a call that is open when self is an instance of a protected method's owner, and the writer of its
    two forms (codegen_call.c) */
 int protected_self_cond(Compiler *c, int id, int owner, int rcv, Buf *b);
@@ -172,10 +171,10 @@ int builtin_class_lacks_cmethod(Compiler *c, int k, const char *qm);
 int respond_to_guard_reaches(Compiler *c, TyKind rt, const char *name);
 struct CplanCells;
 void emit_guarded_presence(Compiler *c, const struct CplanCells *cells, Buf *b);
-/* The test ahead of public_method capture id (CallPlan.closed CP_CLOSED_RUN) of ci's class method mn: CRuby's NameError,
-   naming the class cn's singleton class, where the cells there say no version is public, of the visibility they say,
-   or none live (a statement) */
-void emit_capture_closed_cells(Compiler *c, int id, const char *mn, int ci, const char *cn, Buf *b);
+/* The test ahead of public_method capture id (CallPlan.closed CP_CLOSED_RUN) of ci's method mn (on side sg): CRuby's
+   NameError, naming class cn (or its singleton class when sg), where the cells there say no version is public, of the
+   visibility they say, or none live (a statement) */
+void emit_capture_closed_cells(Compiler *c, int id, const char *mn, int ci, int sg, const char *cn, Buf *b);
 int is_enum_cursor_name(const char *n);
 /* nil's static answer to respond_to?(qm, ...); *prog: by a method of the program's */
 int nil_responds_static(Compiler *c, int id, const char *qm, int argc, const int *argv, int *prog);
@@ -206,6 +205,14 @@ void emit_presence_object(Compiler *c, const CplanPresList *l, int recv, Buf *b)
    `_sp_cls.cls_id == <class> ? (void)(gv_<cell> = 1) : (void)0`), written to
    b. 0, writing nothing, for a call that writes none. */
 int emit_vis_cell_write(Compiler *c, int id, Buf *b);
+/* Emit the C visibility-cell equality condition for global `g` == `vis`
+   (handling both boxed RK_BOXED and scalar global cells). */
+void emit_vis_cell_eq(Compiler *c, const LocalVar *g, int vis, Buf *b);
+/* For a UC_TOP call guarded by CallPlan.vis_cell, emit both its private and
+   protected refusal arms into `ref_priv` and `ref_prot` and return the cell
+   global; returns NULL (freeing any partially emitted buffers) when no guard
+   pair applies. */
+const LocalVar *emit_vis_cell_guard_pair(Compiler *c, int id, const CallPlan *pl, Buf *ref_priv, Buf *ref_prot);
 /* Emit runtime execution-order markers (sp_anc_mark) for dynamic ancestor replay
    when mixin statement `node` (or Class.new site `cls`) belongs to a guarded chain. */
 void emit_anc_dyn_mark(int node, Buf *b, int indent);
@@ -260,6 +267,7 @@ void emit_dedit_entry(Compiler *c, const Scope *s, const char *self, int spliced
 int emit_dedit_observer(Compiler *c, int id, Buf *b);
 /* ...a call from outside a visibility edit may close, which checks the log ahead of the call (0 where call id is
    none), and whether a call is one CRuby lets reach a private or protected method (self's, a send's) */
+int dedit_site_pending(Compiler *c, int id);
 int emit_dedit_site(Compiler *c, int id, Buf *b);
 /* the call emit_dedit_site emits as a public one's, where the log opened its method (-1 outside that arm): its
    target is the method itself, which the lookup answers without its visibility, not the plan's entry that tests
@@ -402,6 +410,8 @@ void refl_class_private_methods(Compiler *c, int ci, ReflNames *r);
 void refl_builtin_singleton_methods(const char *cls, int all, ReflNames *r);
 void refl_class_instance_methods(Compiler *c, int ci, int pub, int prot, ReflNames *r);
 void refl_module_instance_methods(Compiler *c, int m, int prot, ReflNames *r);
+void refl_class_instance_methods_vis(Compiler *c, int ci, int pub, int prot, int priv, ReflNames *r);
+void refl_module_instance_methods_vis(Compiler *c, int m, int pub, int prot, int priv, ReflNames *r);
 void refl_module_own_methods(Compiler *c, int m, int pub, int prot, int priv, ReflNames *r);
 void refl_emit_sym_array(Compiler *c, int cid, ReflNames *r, Buf *b);
 /* How many names of r that array may list: one shown, or one whose
@@ -533,6 +543,7 @@ int builtin_numeric_owns(const char *cls, const char *m);
 int builtin_numeric_arity(const char *m, int *out);
 void emit_bind_call(Compiler *c, int id, int target, const int *argv, int argc, Buf *b);
 void emit_bind_call_boxed(Compiler *c, int id, int target, int kn, const char *sym, const int *argv, int argc, Buf *b);
+int emit_bind_call_held(Compiler *c, int id, int recv, const int *argv, int argc, Buf *b);
 int emit_bind_call_target(Compiler *c, int id, int recv, int target, const int *argv, int argc, Buf *b);
 void emit_bm_abi_args(Buf *b, const char *rb, int abi, const char *sig, int fixed, int rest, int ret, int poly, int pfixed, const char *thunk, int tmin, int tmax);
 int emit_method_obj_on_constant(Compiler *c, int id, int recv, const char *sym, Buf *b);
