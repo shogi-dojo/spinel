@@ -8331,10 +8331,9 @@ static void pin_shadow_take(Compiler *c, PinShadow *ps, LocalVar *lv, TyKind t, 
   ps->derived[k] = d;
 }
 
-/* The joins are over, infer_write_reads_widened's too, which read a pinned
-   table as the poly array it re-derives and re-boxed its rows' locals. The
-   rest of the round reads each slot as its writes derived it, as before, and
-   lv_keep_decisions puts the pins back at its end. */
+/* A write's type newt joined into lv, the local it writes. Answers whether a
+   parameter changed; any other local's change the sweep at the end of
+   infer_write_types reports, once lv_keep_decisions has put the pins back. */
 static int iwt_local_take(Compiler *c, PinShadow *pins, LocalVar *lv, TyKind newt, int val_node) {
   if (!lv || lv->is_block_param) return 0;
   /* Params are typed from call sites (monotonic widen); a body assignment
@@ -8347,11 +8346,14 @@ static int iwt_local_take(Compiler *c, PinShadow *pins, LocalVar *lv, TyKind new
     }
     return 0;
   }
-  TyKind old = lv->type;
   pin_shadow_take(c, pins, lv, newt, val_node);
-  return lv->rbs_seeded && lv->type != old;
+  return 0;
 }
 
+/* The joins are over, infer_write_reads_widened's too, which read a pinned
+   table as the poly array it re-derives and re-boxed its rows' locals. The
+   rest of the round reads each slot as its writes derived it, as before, and
+   lv_keep_decisions puts the pins back at its end. */
 static void pin_shadow_lift(PinShadow *ps) {
   for (int k = 0; k < ps->n; k++) lv_set_type(ps->lv[k], ps->derived[k]);
   free(ps->lv); free(ps->derived);
@@ -8719,10 +8721,11 @@ int infer_write_types(Compiler *c) {
       /* rbs_seeded: pinned externally (an RBS signature, a desugar-synthesized
          temp whose type IS its receiver's); the per-iteration reset must not
          wipe it -- users of such a temp can precede its own (late, synthesized)
-         write in node order and would re-derive from UNKNOWN forever (#2723) */
-      if (!lv->is_param && !lv->is_block_param && !lv->rbs_seeded) {
+         write in node order and would re-derive from UNKNOWN forever (#2723).
+         Its type is stashed all the same, for the sweep */
+      if (!lv->is_param && !lv->is_block_param) {
         lv->gc_root = (int)lv->type;
-        lv_set_type(lv, TY_UNKNOWN);
+        if (!lv->rbs_seeded) lv_set_type(lv, TY_UNKNOWN);
       }
       /* a parameter keeps its type, but what its body assigns it is
          gathered afresh (infer_param_hash_value reads it) */
@@ -9089,18 +9092,17 @@ int infer_write_types(Compiler *c) {
     for (int i = 0; i < c->scopes[s].nlocals; i++)
       lv_keep_decisions(c, &c->scopes[s].locals[i], 1);
 
-  /* Detect change vs the stashed old types -- over EXACTLY the slots the reset
-     above stashed. It used to skip only params and block params, so a slot the
-     reset skips for the third reason, rbs_seeded, was compared against a
-     gc_root nothing ever wrote: 0, which reads as UNKNOWN, against whatever
-     type the slot really has. That answered "changed" every round for every
-     desugar-synthesized temp (`__ie_*` for instance_eval, `__cd_sav_*` for
-     Dir.chdir), and the fixpoint ran to its cap on any program with one
-     (#4116). */
+  /* Detect change vs the stashed old types -- over EXACTLY the slots the loop
+     above stashed: one it did not stash is compared against a gc_root nothing
+     wrote, and answers "changed" every round (#4116). A slot it stashed but
+     did not reset, rbs_seeded, is compared here too and not where its write is
+     joined: a C extension's pinned array (cext_pin_array_producer) joins its
+     producer's typed array to the poly scalar every round, and has its pin back
+     only now. Reported at the join, it ran the fixpoint to its cap. */
   for (int s = 0; s < c->nscopes; s++)
     for (int i = 0; i < c->scopes[s].nlocals; i++) {
       LocalVar *lv = &c->scopes[s].locals[i];
-      if (lv->is_param || lv->is_block_param || lv->rbs_seeded) continue;
+      if (lv->is_param || lv->is_block_param) continue;
       if ((TyKind)lv->gc_root != lv->type) changed = 1;
     }
   comp_touch_count = comp_lv_touch_count = NULL;
