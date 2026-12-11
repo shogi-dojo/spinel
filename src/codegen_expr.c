@@ -2510,6 +2510,13 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
       free(rb3.p);
       return 1;
     }
+    if (slv && repr_of_slot(c, slv).handle && rp.kind == RK_BOXED) {
+      Buf rb3; memset(&rb3, 0, sizeof rb3);
+      emit_local_ref(c, id, lrn, &rb3);
+      str_box_handle(b, rb3.p);
+      free(rb3.p);
+      return 1;
+    }
     if (slv && repr_of_slot(c, slv).handle) {
       /* Borrow the current contents for a byte consumer. The handle
          remains in the local slot, and a nullable slot reads as NULL. */
@@ -6027,6 +6034,15 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
     Buf lunk; memset(&lunk, 0, sizeof lunk);
     /* the untyped left is a call over a boxed receiver: its text is boxed */
     int lboxed = 0;
+    /* an empty `[]` / `{}` left (or a freeze / dup / clone / itself of one)
+       is built at the result's kind, or at its bare kind for a boxed result,
+       which the kept-left arm boxes */
+    int lempty = 0;
+    if (lt == TY_UNKNOWN) {
+      int ek = an_empty_operand_kind(c, left);
+      if (ek && res == TY_POLY) { lt = ek == 1 ? TY_POLY_ARRAY : TY_STR_POLY_HASH; lempty = 1; }
+      else if (ek == 1 ? ty_is_array(res) : ek == 2 && ty_is_hash(res)) { lt = res; lempty = 1; }
+    }
     if (lt == TY_UNKNOWN) {
       emit_expr(c, left, &lunk);
       if (text_diverges(lunk.p ? lunk.p : "")) {
@@ -6077,6 +6093,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
        normal left emits unchanged. */
     else if (lt == TY_UNKNOWN) emit_unresolved_coerced_text(c, left, res, ltxt, b);
     else if (lboxed) buf_puts(b, ltxt);   /* the boxed dispatch, emitted above */
+    else if (lempty && emit_empty_literal_as(c, left, lt, b)) { }
     else if (lo) emit_oint_expr(c, left, lt, b);
     else if (lt_hbox) emit_boxed(c, left, b);
     else if (lhandle) emit_strbuf_handle_of(c, left, b);
@@ -6283,6 +6300,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
        emit_rescue (#3745); an explicit `cause:` was set by the raise */
     buf_printf(b, "if (!_t%d->cause) { sp_gc_wb((void *)_t%d); _t%d->cause = (sp_Exception *)sp_pending_cause; } sp_pending_cause = NULL;\n  ", tce, tce, tce);
     buf_printf(b, "sp_rescue_push((void *)_t%d);\n  ", tce);
+    buf_printf(b, "sp_exc_take_backtrace(_t%d);\n  ", tce);
     /* rescue arm: its preludes (e.g. a hoisted `$!` read) must land INSIDE
        this else block, after the push -- swap g_pre to a local buffer. */
     if (r >= 0) {
@@ -7218,6 +7236,9 @@ static void emit_expr_node(Compiler *c, int id, Buf *b) {
     free(lb.p);
     return;
   }
+  if ((ty_k == NK_IndexOrWriteNode || ty_k == NK_IndexAndWriteNode ||
+       ty_k == NK_IndexOperatorWriteNode) && emit_index_string_write_expr(c, id, b))
+    return;
   if (ty_k == NK_IndexOrWriteNode || ty_k == NK_IndexAndWriteNode) {
     int is_or2 = ty_k == NK_IndexOrWriteNode;
     int ir = nt_ref(nt, id, "receiver");

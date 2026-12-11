@@ -102,6 +102,7 @@ typedef enum {
   BOPE_NONE,
   BOPE_RANGE_CLONE,      /* Range#clone(freeze: ...) */
   BOPE_RANGE_FREEZE,     /* Range#freeze */
+  BOPE_COPY_CLONE,       /* Array#clone / Hash#clone(freeze: ...) */
   BOPE_TEMPLATE,          /* arg, its placeholders filled (codegen_ops.c) */
   BOPE_PSTATUS_SUCCESS,   /* Process::Status#success?: true, false or nil */
   BOPE_CLASS_VALUE,       /* #class of a builtin receiver: the class value of the builtin `arg` names (NilClass's for a nil slot) */
@@ -451,6 +452,10 @@ typedef struct BuiltinOp {
 #define BOPF_NO_RAISE 67108864u
 /* The call raises nothing whatever its operands, a nil one included (== and !=, nil?, !). */
 #define BOPF_NO_RAISE_NILOK 134217728u
+/* The call answers one of the receiver's [key, value] pairs (a Hash's first,
+   shift, min, max, find, min_by, max_by): the class facts give the answer a
+   container of its own holding the receiver's keys and values. */
+#define BOPF_PAIR 268435456u
 
 static inline int bop_returns_handle(const BuiltinOp *op) {
   return op && (op->flags & BOPF_RET_HANDLE) != 0;
@@ -539,6 +544,8 @@ static inline int bop_returns_handle(const BuiltinOp *op) {
 int bop_row_count(void);
 const BuiltinOp *bop_row(int i);
 const BuiltinOp *bop_find(TyKind rt, const char *name, int argc, int has_block);
+/* Does the row of `name` for rt answer one of the receiver's pairs (BOPF_PAIR)? */
+int bop_answers_pair(TyKind rt, const char *name, int argc, int has_block);
 /* Whether `name` is Array#pack (whose 2-arg form writes into its buffer keyword). */
 static inline int bop_is_array_pack_buffer(const char *name) {
   const BuiltinOp *op = bop_find(BOP_ANY_ARRAY, name, 2, 0);

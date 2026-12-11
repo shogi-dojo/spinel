@@ -1608,7 +1608,7 @@ int widen_arrays_from_map_bang(Compiler *c) {
     int body = blockless ? -1 : nt_ref(nt, blk, "body");
     int bn = 0; const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
     if (bn <= 0 && !blockless) continue;
-    TyKind tt = blockless ? TY_POLY : infer_type(c, bb[bn - 1]);
+    TyKind tt = blockless ? TY_POLY : block_value_join_ty(c, body, infer_type(c, bb[bn - 1]));
     if (tt == TY_UNKNOWN) continue;
     int recv = wi_arr >= 0 ? wi_arr : nt_ref(nt, id, "receiver");
     if (recv >= 0) recv = mutated_array(c, recv);
@@ -9081,6 +9081,38 @@ int infer_write_types(Compiler *c) {
     if (!lv || lv->is_param || lv->is_block_param || lv->rbs_seeded) continue;
     TyKind merged = ty_unify(lv->type, TY_POLY);
     if (merged != lv->type) lv_set_type(lv, merged);
+  }
+
+  /* A read that can run before any write of its local (du_read_maybe_unset:
+     `found = true if cond; p found`) answers nil, as a write of nil ahead of
+     it would. A true/false or a by-value struct (a Range, a Rational, a
+     Complex) has no nil of its own, its zero reads as false or 0..0, so the
+     slot takes the nil join a nil write gives it: the boxed value. */
+  {
+    int *par = NULL;
+    DUPos dp = { NULL, NULL };
+    static const NodeKind rk[] = { NK_LocalVariableReadNode, NK_LocalVariableAndWriteNode,
+                                   NK_LocalVariableOperatorWriteNode };
+    for (int q = 0; q < 3; q++)
+    for (int r = comp_kind_first(c, rk[q]); r >= 0; r = comp_kind_next(c, r)) {
+      if (nt_kind(nt, r) != rk[q]) continue;
+      const char *nm = nt_str(nt, r, "name");
+      Scope *rs = nm ? comp_scope_of(c, r) : NULL;
+      LocalVar *lv = rs ? scope_local(rs, nm) : NULL;
+      if (!lv || lv->is_param || lv->is_block_param || lv->rbs_seeded) continue;
+      const TyTraits *tr = ty_traits_of(lv->type);
+      if (!tr || !(lv->type == TY_BOOL || tr->struct_valued) || lv->type == TY_CLASS) continue;
+      if (!par) {
+        par = du_parent_map(nt);
+        if (!par) break;
+        dp.pos = sp_xmalloc(sizeof(int) * ((size_t)nt->count + 1));
+        dp.done = sp_xcalloc((size_t)nt->count + 1, 1);
+        for (int k = 0; k < nt->count; k++) dp.pos[k] = -1;
+      }
+      if (du_read_maybe_unset(c, par, &dp, r, nm)) lv_set_type(lv, ty_unify(lv->type, TY_NIL));
+    }
+    if (par) du_memo_free();
+    free(par); free(dp.pos); free(dp.done);
   }
 
   /* Second pass: re-compute proc_ret for proc-typed locals after body-internal

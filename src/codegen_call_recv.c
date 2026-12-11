@@ -2295,12 +2295,17 @@ static int emit_kind_array_iter_call(Compiler *c, int id, Buf *b, const NodeTabl
         buf_printf(g_pre, " lv_%s = sp_%sArray_get(_t%d, _t%d);\n", bp, k, trecv, ti);
       }
       IterStep st; emit_iter_step_open(c, block, 0, g_indent + 1, &st);
-      const char *msfx = nil_store_sfx(c, k, bb[bn - 1]);
+      /* a `next` of a boxed value beside the typed tail (a promoted
+         Integer) leaves every answer boxed in the step's slot: stored as a
+         boxed element is, checked against the element's kind */
+      int bstep = st.slot && st.slot_ty == TY_POLY && (et == TY_INT || et == TY_FLOAT);
+      const char *msfx = nil_store_sfx(c, k, bstep ? NIL_STORE_BOXED : bb[bn - 1]);
       int sv = g_indent; g_indent++;
       { /* the value first: what it hoists lands in g_pre ahead of the store */
         Buf sv2; memset(&sv2, 0, sizeof sv2);
         /* the _nilable store takes the block value with its nil */
-        if (msfx[0]) {
+        if (bstep) buf_printf(&sv2, "sp_poly_elem_%s(_t%d)", et == TY_FLOAT ? "f" : "i", st.slot);
+        else if (msfx[0]) {
           if (!emit_iter_step_tail_o(c, &st, et, &sv2)) emit_oint_expr(c, bb[bn - 1], et, &sv2);
         }
         else if (bt_h) {
@@ -3144,27 +3149,6 @@ else {
     }
     buf_printf(b, " _t%d; })", t);
     { *out = 1; return 1; }
-  }
-  if (sp_streq(name, "clone") && argc == 1 &&
-      nt_kind(nt, argv[0]) == NK_KeywordHashNode) {
-    /* a real copy: arrays are mutable, so clone must not alias. The
-       freeze: keyword forces the frozen flag, or (nil) carries the
-       receiver's over; the plain dup and clone are builtin-op rows. */
-    int fz = -1;  /* -1: not a recognized keyword; -2: copy receiver's flag; 0/1: forced */
-    int fv = kwh_lookup(nt, argv[0], "freeze");
-    NodeKind fvk = nt_kind(nt, fv);
-    if (fvk == NK_FalseNode) fz = 0;
-    else if (fvk == NK_TrueNode) fz = 1;
-    else if (fvk == NK_NilNode) fz = -2;
-    if (fz != -1) {
-      int ts = ++g_tmp, td = ++g_tmp;
-      buf_printf(b, "({ sp_%sArray *_t%d = ", k, ts); emit_expr(c, recv, b);
-      buf_printf(b, "; sp_%sArray *_t%d = sp_%sArray_dup(_t%d); ", k, td, k, ts);
-      if (fz == -2) buf_printf(b, "if (_t%d) _t%d->frozen = _t%d->frozen; ", ts, td, ts);
-      else buf_printf(b, "_t%d->frozen = %d; ", td, fz);
-      buf_printf(b, "_t%d; })", td);
-      { *out = 1; return 1; }
-    }
   }
   if (sp_streq(name, "zip") && argc >= 1 && argc <= 16 && nt_ref(nt, id, "block") < 0) {
     /* recv.zip(b, c...) → [[recv[0],b[0],c[0],...], ...] as PolyArray of PolyArrays */
@@ -4260,7 +4244,7 @@ static int emit_typed_array_call(Compiler *c, int id, Buf *b, const NodeTable *n
         buf_printf(g_pre, "sp_StrArray_set_e(_t%d, _t%d, SP_STR_HDL(%s));\n", trecv, ti, vb.p ? vb.p : "NULL");
       }
       else {
-        const char *fsfx = nil_store_sfx(c, fk, fbb[fbn - 1]);
+        const char *fsfx = nil_store_sfx(c, fk, st.slot && st.slot_ty == TY_POLY ? NIL_STORE_BOXED : fbb[fbn - 1]);
         /* the _nilable store takes the value with its nil (a block
            parameter that can be nil, a nullable read); the plain store the
            sink's plain value; a boxed value is checked against the
@@ -11023,6 +11007,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
                      : eff_argc == 0 ? "sp_float_round_half_i"
                      : !ndl          ? "sp_float_round_half_v"
                      : nd_lit > 0    ? "sp_float_round_half_f"
+                     : nd_lit < 0 && g_promote_mode ? "sp_float_round_half_v"
                                      : "sp_float_round_half_i";
       buf_printf(b, "%s(_t%d", fn, tv);
       if (!pv_wide) {
