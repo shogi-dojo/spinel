@@ -8227,6 +8227,16 @@ static int emit_when_typed_test(Compiler *c, int cond, int t, TyKind pt, Buf *b)
     if (oint_kind(pt)) case_nil_test(t, 1, b);
     else buf_printf(b, "(_t%d == NULL)", t);
   }
+  /* true, false and a Range are not nil, and a Symbol that is holds -1:
+     compared with nil's 0, a false and the program's first Symbol matched,
+     and a Range did not build */
+  else if (repr_of(c, cond).as_ty == TY_NIL &&
+           (pt == TY_BOOL || pt == TY_SYMBOL || pt == TY_RANGE || pt == TY_FLOAT_RANGE)) {
+    buf_puts(b, "(");
+    if (nt_kind(c->nt, cond) != NK_NilNode) { buf_puts(b, "(void)("); emit_expr_for_effect(c, cond, b); buf_puts(b, "), "); }
+    if (pt == TY_SYMBOL) buf_printf(b, "_t%d == (sp_sym)-1)", t);
+    else buf_printf(b, "(void)_t%d, 0)", t);
+  }
   else if (reidx >= 0 && pt == TY_STRING) {
     buf_printf(b, "(sp_re_match(%s, _t%d) >= 0)", re_pat_name(reidx), t);
   }
