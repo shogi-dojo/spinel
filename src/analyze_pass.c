@@ -15411,6 +15411,17 @@ static int bind_args_params(Compiler *c, int call_id, int mi, const int *argv, i
      (widen_boxed_array_sources) */
   if (wbas_shared && wbas_share_changed) wbas_share_step(wbas_share_changed, wbas_share_any);
   if (call_in_inactive_scope(c, call_id)) return 0;
+  /* A version entry made after compute_reachable is reached by a call that
+     binds it: its arms' calls then bind their versions' parameters (the test
+     above), which nothing else types. */
+  if (m->entry != ENTRY_NONE && !m->reachable) {
+    const Scope *site = comp_scope_of(c, call_id);
+    if (site && site->reachable) {
+      m->reachable = 1;
+      comp_touch_scope(m->idx);
+      changed = any_changed = 1;
+    }
+  }
   /* `callee(...)`: the arg list is a single ForwardingArgumentsNode. Bind the
      callee's params from the enclosing `def foo(...)` method's synthesized
      __fwd_* params, positionally, so the callee's return type resolves (#1288).
