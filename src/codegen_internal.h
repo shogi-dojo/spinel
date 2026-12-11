@@ -112,6 +112,14 @@ static inline CgPre cg_pre_enter(Buf *pre, int indent) {
   return s;
 }
 static inline void cg_pre_leave(CgPre s) { g_pre = s.pre; g_indent = s.indent; }
+/* Redirect g_pre into a fresh empty side buffer `fresh_pre` (never an
+   in-progress output buffer, since emit_into_pre_line splices at the last
+   newline in g_pre), without altering g_indent. Drain `fresh_pre` into the
+   destination buffer after cg_pre_restore. */
+static inline Buf *cg_pre_capture(Buf *fresh_pre) { Buf *sv = g_pre; g_pre = fresh_pre; return sv; }
+static inline void cg_pre_restore(Buf *sv) { g_pre = sv; }
+typedef enum { CE_EXPR, CE_BOXED, CE_INT } CgEmitMode;
+void emit_captured_init(Compiler *c, CgEmitMode mode, int node, const char *ctype, int tmp, Buf *b);
 static inline void buf_drain_to(Buf *src, Buf *dst) {
   if (src->p) { buf_puts(dst, src->p); free(src->p); src->p = NULL; src->len = src->cap = 0; }
 }
@@ -512,10 +520,6 @@ typedef struct {
 
 typedef struct {
   int ie_poly_node;
-  int rto_nil_obj;
-  int rto_by_cls;
-  int rto_exc;
-  int rto_force_ia;
   int setter_value_inner;
   int cls_value_recv;
   int sn_proc_node;
@@ -535,10 +539,6 @@ typedef struct {
 extern CgEmitState g_cg;
 
 #define g_ie_poly_node                     (g_cg.arm.ie_poly_node)
-#define g_rto_nil_obj                      (g_cg.arm.rto_nil_obj)
-#define g_rto_by_cls                       (g_cg.arm.rto_by_cls)
-#define g_rto_exc                          (g_cg.arm.rto_exc)
-#define g_rto_force_ia                     (g_cg.arm.rto_force_ia)
 #define g_setter_value_inner               (g_cg.arm.setter_value_inner)
 #define g_cls_value_recv                   (g_cg.arm.cls_value_recv)
 #define g_sn_proc_node                     (g_cg.arm.sn_proc_node)
@@ -735,11 +735,15 @@ int call_targets_yielding_method(Compiler *c, int id);   /* codegen_iter.c */
    it is a temp the binder assigned before the binding is read
    (view_bind_temp; view_ran_first asks it); ARGOV_HELD, that temp is rooted
    for the binding's life (view_hold); ARGOV_HANDLE, it is a String handle
-   (view_hold_handle). */
-#define ARGOV_OINT 1u
-#define ARGOV_RAN  2u
-#define ARGOV_HELD 4u
-#define ARGOV_HANDLE 8u
+   (view_hold_handle); ARGOV_RETAINED, an outer emitter still reads that temp
+   after the inner call returns (view_retain / view_retained, e.g. a setter
+   assignment returning its RHS temp), so the bound node is aliased and not
+   fresh single-use storage. */
+#define ARGOV_OINT     1u
+#define ARGOV_RAN      2u
+#define ARGOV_HELD     4u
+#define ARGOV_HANDLE   8u
+#define ARGOV_RETAINED 16u
 typedef struct {
   int *node;
   char (*text)[ARGOV_TEXT_LEN];
@@ -1307,9 +1311,13 @@ typedef struct {
   int gen_obj_hash, gen_obj_to_json, gen_obj_to_h, gen_obj_struct_values;
   int gen_cls_answers, gen_obj_with, gen_obj_hashkey, gen_obj_valeq;
   int re_init_needed, exc_reinit_hook;
+  unsigned char *pruned_consts, *pruned_const_nodes;
+  int pruned_consts_n, pruned_const_nodes_n, pruned_const_any;
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
+  free(g_cgp.pruned_consts);
+  free(g_cgp.pruned_const_nodes);
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
 }
@@ -1687,6 +1695,7 @@ void ran_first_unbind(int n);
 /* Bind node v to its value temp _t<t>, with th its handle's temp or -1
    (codegen_fold.c) */
 void ran_first_bind(int v, int t, int th);
+void ran_first_bind_o(int v, int t, int th, int to);
 void ran_first_bind_read(int v, int th);
 int ran_first_read_handle(int node);
 int reopen_override_block_ok(Compiler *c, int id);
@@ -3290,6 +3299,11 @@ void view_hold(int slot);
 void view_hold_handle(int slot);
 /* The node's latest binding is held, and its temp is a String handle. */
 int view_held_handle(int node);
+/* Mark the ran-first binding at `slot` as retained by an outer emitter after
+   the inner call returns (e.g. emit_setter_assign_value returning its RHS
+   temp): the value is aliased rather than single-use fresh storage. */
+void view_retain(int slot);
+int view_retained(int node);
 /* A constant receiver's read effect already ran for the enclosing emission. */
 int view_const_read_done(Compiler *c, int id);
 int view_push_const_read(Compiler *c, int id);
@@ -3712,7 +3726,6 @@ void emit_tail_recv_value(Compiler *c, int id, int rr, Buf *b);
 const char *op_assign_int_conv(TyKind slot, const char *op);
 void emit_cond(Compiler *c, int id, Buf *b);
 int static_isa_cond(Compiler *c, int pred);
-int static_respond_to_cond(Compiler *c, int pred);
 int call_on_builtin_class_missing(Compiler *c, int id);
 int static_block_given_cond(Compiler *c, int pred);
 void emit_if(Compiler *c, int id, Buf *b, int indent, int is_unless, int tail);
@@ -3799,6 +3812,7 @@ void emit_int_index_late(Compiler *c, int node, int tk, char *redo, size_t n, Bu
 int index_sum_lit(Compiler *c, int node, long long *lit);
 void emit_str_expr(Compiler *c, int node, Buf *b);
 void emit_path_expr(Compiler *c, int node, Buf *b);
+void emit_io_readlines_args(Compiler *c, const char *r, int path, const int *pos, int np, const char *chomp, Buf *b);
 void emit_to_s_expr(Compiler *c, int node, Buf *b);
 /* Converted String operands held across the call they enter (codegen.c).
    `guarded` declines the hold: the arm wrapped its body in a nil-receiver
@@ -3899,6 +3913,12 @@ void emit_method_signature(Compiler *c, Scope *s, Buf *b);
 void emit_method_entry_args(Compiler *c, Scope *s, Buf *args);
 void emit_method_self_ctype(Compiler *c, const Scope *s, Buf *b);   /* instance method s's self type, as its signature spells it before `self` */
 int iter_scope_emitted(Compiler *c, int s);   /* scope s is written out: reached, or a proc-form clone emission writes (codegen.c) */
+/* Prune unread pure constant initializations before feature scans and emission (#10592, codegen_util.c). */
+void cg_prune_unread_pure_consts(Compiler *c);
+int cg_const_pruned(const Compiler *c, int ci);
+int cg_const_node_pruned(int id);
+int cg_node_only_pruned_const_val(const Compiler *c, int id);
+int cg_has_pruned_consts(void);
 int conv_reads_shared_storage(Compiler *c, int node);
 int emit_array_into_poly_slot(Compiler *c, TyKind slot, int v, Buf *b);
 void proc_collect_used(Compiler *c, int id, NameSet *out);
@@ -4019,19 +4039,14 @@ void emit_int_count_walk_head(Buf *b, int indent, const char *count, const char 
 int gvar_is_oint(Compiler *c, const LocalVar *g);
 int civ_is_oint(Compiler *c, int cid, int iv);
 int cvar_is_oint(Compiler *c, int cid, int idx);
-/* The node's natural C expression is an sp_oint / sp_ofloat (an Integer or
-   Float node only): a nullable read no guard narrowed, a call answering an
-   oint, a nil literal, a conditional with a nullable arm. */
-int node_is_oint(Compiler *c, int node);
-static inline void oint_open(Compiler *c, int id, TyKind t, Buf *b) { if (!node_is_oint(c, id)) buf_printf(b, "%s(", oint_arg(t)); }
-static inline void oint_close(Compiler *c, int id, Buf *b) { if (!node_is_oint(c, id)) buf_puts(b, ")"); }
-static inline void oint_lift_open(Compiler *c, int id, TyKind t, Buf *b) { if (node_is_oint(c, id)) buf_printf(b, "%s(", oint_of(t)); }
-static inline void oint_lift_close(Compiler *c, int id, Buf *b) { if (node_is_oint(c, id)) buf_puts(b, ")"); }
+/* Wrap an sp_oint / sp_ofloat emitter to unwrap when id is not an opt producer
+   (oint_open/close) or lift a plain scalar when id is one (oint_lift_open/close). */
+static inline void oint_open(Compiler *c, int id, TyKind t, Buf *b) { if (!repr_opt_producer(c, id)) buf_printf(b, "%s(", oint_arg(t)); }
+static inline void oint_close(Compiler *c, int id, Buf *b) { if (!repr_opt_producer(c, id)) buf_puts(b, ")"); }
+static inline void oint_lift_open(Compiler *c, int id, TyKind t, Buf *b) { if (repr_opt_producer(c, id)) buf_printf(b, "%s(", oint_of(t)); }
+static inline void oint_lift_close(Compiler *c, int id, Buf *b) { if (repr_opt_producer(c, id)) buf_puts(b, ")"); }
 /* `obj.class.name`'s dispatch switch has an arm answering an sp_oint / sp_ofloat */
 int class_switch_arm_oint(Compiler *c, int call, int cid, const char *name);
-/* node_is_oint, or a leaf read of a slot that is an oint (a nil guard may
-   have narrowed the read): emit_oint_expr yields the bare oint for it, and
-   its box reads the nil */
 /* node as an sp_oint / sp_ofloat: the bare producer, a plain value wrapped
    in sp_oint_of, nil as sp_oint_nil(); a slot read as its slot's own oint */
 void emit_oint_expr(Compiler *c, int node, TyKind t, Buf *b);

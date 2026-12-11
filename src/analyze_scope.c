@@ -6482,7 +6482,8 @@ void register_undefs(Compiler *c) {
   ElabEntry *a = elab_entries(c, 1u << LR_UNDEF | 1u << LR_DEF | 1u << LR_DEFINE_METHOD |
                                  1u << LR_READER | 1u << LR_WRITER | 1u << LR_ALIAS, &n);
   for (int i = 0; i < n; i++) {
-    if (a[i].kind != LR_UNDEF || a[i].cls < 0 || a[i].sg) continue;
+    if (a[i].kind != LR_UNDEF || a[i].cls < 0) continue;
+    if (a[i].sg) { c->classes[a[i].cls].has_cm_undef_remove = 1; continue; }
     int later = 0;
     for (int j = i + 1; j < n && !later; j++)
       later = a[j].kind != LR_UNDEF && a[j].cls == a[i].cls && a[j].sg == a[i].sg && sp_streq(a[j].name, a[i].name);
@@ -6494,13 +6495,16 @@ void register_undefs(Compiler *c) {
 /* Each class's removes, from the load record, as register_undefs takes the
    undefs: a remove_method of an instance method that no later definition of
    the name on the class follows leaves the table without the class's own,
-   and a lookup goes on past the class (an undef stops it). */
+   and a lookup goes on past the class (an undef stops it). On the class
+   side, record that the class has a singleton removal/undef so call sites
+   consult the load record at their point. */
 void register_removes(Compiler *c) {
   int n = 0;
   ElabEntry *a = elab_entries(c, 1u << LR_REMOVE | 1u << LR_DEF | 1u << LR_DEFINE_METHOD |
                                  1u << LR_READER | 1u << LR_WRITER | 1u << LR_ALIAS, &n);
   for (int i = 0; i < n; i++) {
-    if (a[i].kind != LR_REMOVE || a[i].cls < 0 || a[i].sg) continue;
+    if (a[i].kind != LR_REMOVE || a[i].cls < 0) continue;
+    if (a[i].sg) { c->classes[a[i].cls].has_cm_undef_remove = 1; continue; }
     int later = 0;
     for (int j = i + 1; j < n && !later; j++)
       later = a[j].kind != LR_REMOVE && a[j].cls == a[i].cls && a[j].sg == a[i].sg && sp_streq(a[j].name, a[i].name);
@@ -9101,10 +9105,11 @@ void resolve_parents(Compiler *c) {
     for (int k = c->classes[i].parent, guard = 0; k >= 0 && guard < 256; k = c->classes[k].parent, guard++) {
       ClassInfo *pc = &c->classes[k];
       for (int j = 0; j < pc->nsg_readers + pc->nsg_writers; j++) {
-        const char *base = j < pc->nsg_readers ? pc->sg_readers[j] : pc->sg_writers[j - pc->nsg_readers];
-        int own = j < pc->nsg_readers ? comp_is_sg_reader(&c->classes[i], base)
-                                      : comp_is_sg_writer(&c->classes[i], base);
-        if (j < pc->nsg_readers) comp_add_sg_reader(&c->classes[i], base);
+        int is_w = j >= pc->nsg_readers;
+        const char *base = is_w ? pc->sg_writers[j - pc->nsg_readers] : pc->sg_readers[j];
+        int own = is_w ? comp_is_sg_writer(&c->classes[i], base)
+                       : comp_is_sg_reader(&c->classes[i], base);
+        if (!is_w) comp_add_sg_reader(&c->classes[i], base);
         else comp_add_sg_writer(&c->classes[i], base);
         if (!own) comp_add_sg_inh(&c->classes[i], base);
         if (comp_is_sg_civ(&c->classes[i], base)) continue;
@@ -14325,8 +14330,6 @@ typedef struct PivsFacts {
   struct { int call; uint64_t done[4]; unsigned char state[8]; } *seen;
   int nmemo, cmemo, memo_n, memo_count, memo_cap;
   unsigned memo_ver, memo_rb;  /* memo_rb: the rebound marks' version (ie_rebound_marks) */
-  NtStamp memo_stamp;
-  unsigned long memo_edits;
   size_t *dirty_slots;
   int ndirty_slots, cdirty_slots;
   int query, sweep, active;  /* active: the memo entry the query fills, -1 for none */
@@ -15017,19 +15020,16 @@ static void pivs_local_escapes_build(const NodeTable *nt) {
     }
 }
 /* Does a read of a local named vn appear where it is handed on? The names
-   are kept while the table has changed only by local reads appended (each
-   an edit per version bump), calls renamed between names pivs_read_root
-   reads alike, and int fields set: the walk reads no int field, and the
-   boxed `[]` re-entry under the name `new` (emit_boxed_class_aref), which
-   renames its call and sets its index_ctor and puts both back, made a walk
-   of the whole table for each `[]` it emitted. */
+   are kept while the table has changed only by calls renamed between names
+   pivs_read_root reads alike and int fields set: the walk reads no int field,
+   and the boxed `[]` re-entry under the name `new` (emit_boxed_class_aref),
+   which renames its call and sets its index_ctor and puts both back, made a
+   walk of the whole table for each `[]` it emitted. */
 static int pivs_local_escapes(Compiler *c, const char *vn) {
   const NodeTable *nt = c->nt;
-  if (g_esc_nt == nt && g_esc_cnt >= 0 && nt_renames_spare(nt, g_esc_stamp, pivs_rv_reads_name) &&
-      nt->count >= g_esc_cnt &&
-      nt->edits - nt->int_edits == g_esc_edits + (unsigned long)(nt->read_version - g_esc_stamp.reads) &&
-      nt_appended_only_local_reads(nt, g_esc_cnt)) {
-    g_esc_cnt = nt->count; g_esc_stamp = nt_stamp(nt); g_esc_edits = nt->edits - nt->int_edits;
+  if (g_esc_nt == nt && g_esc_cnt == nt->count && nt_renames_spare(nt, g_esc_stamp, pivs_rv_reads_name) &&
+      nt->edits - nt->int_edits == g_esc_edits) {
+    g_esc_stamp = nt_stamp(nt);
     return anh_find(&g_esc_names, vn) >= 0;
   }
   anh_free(&g_esc_names); memset(&g_esc_names, 0, sizeof g_esc_names);
@@ -15677,19 +15677,9 @@ static PivsFacts *pivs_ready(Compiler *c) {
   PivsFacts *f = pivs_facts(c);
   const NodeTable *nt = c->nt;
   ie_rebound_marks(c);
-  if (f->memo_n == c->nclasses && f->memo_rb == c->ie_map.rb_ver && f->memo_count >= 0) {
-    if (f->memo_count == nt->count && f->memo_ver == nt->version) return f;
-    /* Appended NK_LocalVariableReadNode nodes (nt_new_local_read) cannot
-       change existing receiver-class or Hash-origin memo answers. */
-    if (nt_stamp_holds(nt, f->memo_stamp, 0) && nt->count >= f->memo_count &&
-        nt->edits == f->memo_edits + (unsigned long)(nt->version - f->memo_stamp.version) &&
-        nt_appended_only_local_reads(nt, f->memo_count)) {
-      pivs_memo_ensure_cap(f, nt->count);
-      f->memo_count = nt->count; f->memo_ver = nt->version;
-      f->memo_stamp = nt_stamp(nt); f->memo_edits = nt->edits;
-      return f;
-    }
-  }
+  if (f->memo_n == c->nclasses && f->memo_rb == c->ie_map.rb_ver &&
+      f->memo_count == nt->count && f->memo_ver == nt->version)
+    return f;
   for (int i = 0; i < f->nmemo; i++) {
     free(f->memo[i].set); free(f->memo[i].cls); free(f->memo[i].hash); free(f->memo[i].cvals);
     free(f->memo[i].key_node); free(f->memo[i].key_kind);
@@ -15700,8 +15690,6 @@ static PivsFacts *pivs_ready(Compiler *c) {
   f->nshared = 0;
   f->ninit_done = 0;
   f->memo_ver = nt->version;
-  f->memo_stamp = nt_stamp(nt);
-  f->memo_edits = nt->edits;
   f->memo_rb = c->ie_map.rb_ver;
   pivs_memo_ensure_cap(f, nt->count);
   if (f->query > 2000000000) {
@@ -16882,6 +16870,20 @@ int infer_ivar_types(Compiler *c) {
         continue;
       }
       TyKind rt = infer_type(c, recv);
+      if (rt == TY_POLY || rt == TY_CLASS) {
+        for (int ci2 = 0; ci2 < c->nclasses; ci2++) {
+          char wbase[256];
+          if (!comp_sg_writer_reached(c, ci2, nm, wbase, sizeof wbase)) continue;
+          ClassInfo *wci = &c->classes[ci2];
+          if (!comp_is_sg_civ(wci, wbase)) continue;
+          char wivn[sizeof wbase + 1]; snprintf(wivn, sizeof wivn, "@%s", wbase);
+          int wiv = comp_ivar_index(wci, wivn);
+          if (wiv < 0 || class_ivar_pin_holds(wci, wivn, vt)) continue;
+          if (vt == TY_NIL) { nil_write_note(&nilw, ci2, wci->ivars[wiv]); continue; }
+          TyKind merged = ty_unify(wci->ivar_types[wiv], empty_container_write(c, argv[0], vt, wci->ivar_types[wiv]));
+          if (merged != wci->ivar_types[wiv]) { ivar_set_type(wci, wiv, merged); changed = 1; }
+        }
+      }
       if (vt == TY_NIL) {
         /* a nil write doesn't pin the ivar type, but it can box it: the
            receiver's class, or every class this writer could reach */

@@ -1929,6 +1929,11 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB)
 	grep -q '"line":10,"col":0,.*"kind":"DefNode","name":"total",.*"return_nullable":false' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: an Integer-returning method no nil reaches has return_nullable false)"; ok=0; }; \
 	grep -q '"line":6,"col":0,.*"kind":"DefNode","name":"find",.*"rbs":"Symbol","owner":"Object","signature":"[^"]*","widened":true}' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: an untyped return carries no return_nullable)"; ok=0; }; \
 	grep -q '"line":6,"col":12,.*"kind":"RequiredParameterNode","name":"k","type":"int","rbs":"Integer","nullable":false' "$$tmp/etn.json" || { echo "infer-test: FAIL (--emit-types: a parameter record answers for its slot)"; ok=0; }; \
+	$(SPINEL) test/infer/emit_types_owner.rb --emit-types -o "$$tmp/eto.json" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-types on emit_types_owner)"; exit 1; }; \
+	grep -q '"line":8,"col":14,.*"name":"by","type":"int",.*"owner":"Ticks"}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: an includer's analysis of a module method names its owner)"; ok=0; }; \
+	grep -q '"line":8,"col":14,.*"name":"by","type":"float",.*"owner":"Meter"}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: each includer's analysis has its own record)"; ok=0; }; \
+	grep -q '"line":24,"col":8,.*"name":"x","type":"string",.*"owner":"B","singleton":true}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: a subclass's analysis of a class method names its owner)"; ok=0; }; \
+	grep -q '"line":7,"col":11,.*"name":"by","type":"int","rbs":"Integer","nullable":false}' "$$tmp/eto.json" || { echo "infer-test: FAIL (--emit-types: a record alone at its place has no owner)"; ok=0; }; \
 	$(SPINEL) test/poly_attr_writer_distinct_family_override.rb --emit-types -o "$$tmp/paf.json" >/dev/null 2>&1 || { echo "infer-test: FAIL (--emit-types on distinct poly attr-writer families)"; ok=0; }; \
 	grep -q '"line":17,"col":4,.*"kind":"InstanceVariableReadNode","name":"@params","type":"str_str_hash"' "$$tmp/paf.json" && \
 	grep -q '"line":35,"col":4,.*"kind":"InstanceVariableReadNode","name":"@params","type":"str_str_hash"' "$$tmp/paf.json" || { echo "infer-test: FAIL (an unknown writer merged distinct @params families)"; ok=0; }; \
@@ -2607,7 +2612,7 @@ gate-nightly:
 # happens elsewhere at the same commit (the maintainer's merge cycle runs it
 # on a second machine beside the CI lanes). A plain `make gate` runs it.
 GATE_RUBYSPEC ?= 1
-gate-legs: $(if $(filter 0,$(GATE_RUBYSPEC)),,gate-rubyspec) gate-test gate-bench gate-optcarrot gate-rubyboy gate-pkg-ondemand gate-props gate-method-table
+gate-legs: $(if $(filter 0,$(GATE_RUBYSPEC)),,gate-rubyspec) gate-test gate-bench gate-optcarrot gate-rubyboy gate-pkg-ondemand gate-props gate-method-table gate-mcu-defines
 # The corpus leg's C optimization level: -O1 under gcc, -O0 under clang, as
 # the CI lanes have it (ci.yml's "Run tests"): gcc's -O1 prunes spinel_rt.h's
 # unreferenced statics and compiles faster than its -O0, while clang's -O1
@@ -4054,6 +4059,18 @@ gate-rubyspec:
 gate-method-table: gate-optcarrot | $(SPINEL_TIMEOUT)
 	@METHOD_TABLE_CHECK_JOBS=$(or $(METHOD_TABLE_CHECK_JOBS),$(NPROC)) METHOD_TABLE_CHECK_TIMEOUT=$(SPINEL_TIMEOUT) \
 	  tools/method_table_check.sh -q
+
+# The runtime under the bare-metal MCU defines, SP_NO_SLAB and SP_NO_GC_PHASES:
+# no other leg builds it, so a slab entry point added without its stand-in in
+# lib/sp_gc.h would first fail on a device. tools/mcu_defines_check.sh compiles
+# every RT_MEMBERS file with both, links a small program against them and
+# compares its output with CRuby's, plain and under GC stress. The result
+# cache does not cover it.
+.PHONY: mcu-defines-check gate-mcu-defines
+mcu-defines-check: $(SPINEL) $(RE_OBJ) $(PLATFORM_OBJ) lib/spinel_rt_responds_generated.h
+	@tools/mcu_defines_check.sh "$(SPINEL)" "$(CC)" "$(COPT)" "$(NPROC)" "$(RE_OBJ)" "$(PLATFORM_OBJ)" \
+	  "$(PLATFORM_LIBS) $(if $(filter Linux,$(HOST_UNAME)),-lcrypt)" "$(RT_MEMBERS)"
+gate-mcu-defines: mcu-defines-check
 
 # ---- Install ----
 

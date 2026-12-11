@@ -3894,7 +3894,7 @@ static int if_arm_static_cond(Compiler *c, int pred) {
   if (pred >= 0 && nt_pass_flag(c->nt, pred, NT_PF_ENGINE_CHECK) > 0)
     return nt_kind(c->nt, pred) == NK_TrueNode ? 1 : 0;
   int sc = static_isa_cond(c, pred);
-  if (sc < 0) sc = static_respond_to_cond(c, pred);
+  if (sc < 0) sc = cplan_static_respond_to_cond(c, pred);
   if (sc < 0) sc = static_nil_ivar_cond(c, pred);
   if (sc < 0) sc = static_nil_reader_cond(c, pred);
   if (sc < 0) sc = static_block_given_cond(c, pred);
@@ -15598,7 +15598,7 @@ int poly_writer_attr_arms(Compiler *c, int id, const char *name, int argc, int p
      the call's oint result */
   int ret_fits = ret == TY_POLY ||
                  (pos_argc == 1 && ret != TY_UNKNOWN && is_scalar_ret(ret) &&
-                  (ret == val_ty || (val_ty == TY_POLY && oint_kind(ret) && node_is_oint(c, id))));
+                  (ret == val_ty || (val_ty == TY_POLY && oint_kind(ret) && repr_opt_producer(c, id))));
   if (is_setter_val || argc != 1 || !(pos_argc == 1 || wr_kw) || splat_a >= 0 || !(kwh < 0 || wr_kw) ||
       !ret_fits || nt_ref(c->nt, id, "block") >= 0 || !name_is_plain_setter(name) ||
       !setter_base_name(name, wbase, cap))
@@ -19505,7 +19505,7 @@ static int emit_call_stmt(Compiler *c, int id, Buf *b, int indent, const NodeTab
             int unk_rhs = at == TY_UNKNOWN;
             /* an Integer or a Float that may be nil goes boxed, nil and all,
                as the value form's does (#8769) */
-            if (!nil_rhs && !unk_rhs && (ty_is_int_or_float(at)) && node_is_oint(c, argv[0])) unk_rhs = 1;
+            if (!nil_rhs && !unk_rhs && (ty_is_int_or_float(at)) && repr_opt_producer(c, argv[0])) unk_rhs = 1;
             /* a String argument that is a handle is held as
                it, and each arm stores it (the value form's rule,
                emit_poly_index_call) */
@@ -20805,7 +20805,11 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       emit_indent(rb, g_pre ? g_indent : indent);
       emit_ctype(c, rt, rb);
       buf_printf(rb, " _t%d = ", trecv); buf_puts(rb, rx.p ? rx.p : ""); buf_puts(rb, ";");
-      if (ty_is_array(ivt) || ivt == TY_POLY_ARRAY) { buf_puts(rb, " "); emit_gc_root_tmp(c, rt, trecv, rb); }
+      if (!comp_ty_value_obj(c, rt) &&
+          (ty_is_array(ivt) || ivt == TY_STRING || ivt == TY_POLY || ivt == TY_BIGINT ||
+           rhstr.kind == RK_BOXED || operand_may_allocate(c, val) || order_may_drop_state(c, val))) {
+        buf_puts(rb, " "); emit_gc_root_tmp(c, rt, trecv, rb);
+      }
       buf_puts(rb, "\n");
       free(rx.p);
       const char *acc = comp_ty_value_obj(c, rt) ? "." : "->";
@@ -21130,6 +21134,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
     return 1;
   }
   if (ty_k == NK_GlobalVariableWriteNode || ty_k == NK_ConstantWriteNode) {
+    if (ty_k == NK_ConstantWriteNode && cg_const_node_pruned(id)) return 1;
     const char *nm = key_name(c, id);
     int isg = ty_k == NK_GlobalVariableWriteNode;
     const char *pfx = isg ? "gv" : "cst";
@@ -21267,6 +21272,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
     return 1;
   }
   if (ty_k == NK_ConstantPathWriteNode) {
+    if (cg_const_node_pruned(id)) return 1;
     /* `Mod::X = v`: resolve the constant on the path target and assign. The
        constant must already be typed (registered by analysis), like the
        operator/or/and path-write forms. */
@@ -22932,7 +22938,7 @@ void emit_stmt_tail_inner(Compiler *c, int id, Buf *b, int indent) {
         int slot_o8 = g_result_var ? g_result_oint : g_ret_oint;
         int want_poly8 = g_result_var ? g_result_poly : ((g_result_var ? g_result_ty : g_ret_type) == TY_POLY);
         if (plain9 && oint_kind(it9) && (want_poly8 || slot_o8) && ivar_has_nilbit(c, icls9, iidx9) &&
-            node_is_oint(c, id)) {
+            repr_opt_producer(c, id)) {
           char pfx8[128], bt8[160];
           Buf f8; memset(&f8, 0, sizeof f8);
           snprintf(pfx8, sizeof pfx8, "%s%s", g_self, g_self_deref);
@@ -23946,29 +23952,25 @@ TyKind hold_hash_store_key(Compiler *c, int key, TyKind rt, int temp, Buf *b) {
   TyKind kt = ty_hash_key(rt);
   Repr kr = repr_of(c, key);
   if (kt == TY_STRING && kr.kind == RK_BOXED) {
-    Buf held = {0}, *saved_pre = g_pre;
-    g_pre = b;
-    emit_expr(c, key, &held);
-    g_pre = saved_pre;
-    buf_printf(b, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d); ", temp, held.p, temp);
-    free(held.p);
+    emit_captured_init(c, CE_BOXED, key, "sp_RbVal", temp, b);
+    buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); ", temp);
     return TY_POLY;
   }
   if (kt == TY_STRING && (ty_is_string(kr.as_ty))) {
-    Buf held = {0}, *saved_pre = g_pre;
-    g_pre = b;
+    Buf kpre = {0}, held = {0}, *saved_pre = cg_pre_capture(&kpre);
     hold_string_handle_decl(c, key, temp, 1, &held);
-    g_pre = saved_pre;
+    cg_pre_restore(saved_pre);
+    buf_drain_to(&kpre, b);
     buf_puts(b, held.p);
     free(held.p);
     buf_puts(b, " ");
     return TY_STRING;
   }
-  Buf held = {0}, *saved_pre = g_pre;
-  g_pre = b;
+  Buf kpre = {0}, held = {0}, *saved_pre = cg_pre_capture(&kpre);
   emit_hash_store_key(c, key, rt, &held);
-  g_pre = saved_pre;
-  buf_printf(b, "%s _t%d = %s; ", c_type_name(kt), temp, held.p ? held.p : "0");
+  cg_pre_restore(saved_pre);
+  buf_drain_to(&kpre, b);
+  buf_printf(b, "%s _t%d = %s; ", c_type_name(kt), temp, (held.p && held.p[0]) ? held.p : (kt == TY_POLY ? "sp_box_nil()" : "0"));
   free(held.p);
   if ((operand_may_allocate(c, key) || (kt == TY_POLY && box_copies_struct(c, key))) && needs_root(kt)) {
     emit_gc_root_tmp(c, kt, temp, b);
@@ -25813,13 +25815,12 @@ enum { IOW_RHS_EXPR, IOW_RHS_BOXED, IOW_RHS_INT };
    of the whole statement, so it runs after the receiver, key and slot read
    already emitted there, as Ruby orders them. */
 static char *iow_rhs(Compiler *c, int v, int mode, Buf *pre) {
-  Buf rb; memset(&rb, 0, sizeof rb);
-  Buf *sv = g_pre;
-  if (pre) g_pre = pre;
+  Buf cap = {0}, rb = {0};
+  Buf *sv = pre ? cg_pre_capture(&cap) : g_pre;
   if (mode == IOW_RHS_BOXED) emit_boxed(c, v, &rb);
   else if (mode == IOW_RHS_INT) emit_int_expr(c, v, &rb);
   else emit_expr(c, v, &rb);
-  g_pre = sv;
+  if (pre) { cg_pre_restore(sv); buf_drain_to(&cap, pre); }
   return rb.p ? rb.p : sp_xstrdup("");
 }
 
@@ -25860,13 +25861,16 @@ static void iow_capture_slot(Compiler *c, TyKind t, char *slot, size_t n, Buf *b
 }
 
 /* The right-hand side of `a[i] ||= v` / `&&= v`, emitted after its guard's
-   `if (...)`. An effectful one opens a block there and leaves its prelude in
-   it: hoisted ahead of the statement, that prelude ran even when the guard
-   skipped the write, and before the receiver, key and slot read. */
+   `if (...)`. Any prelude it emits is captured into a fresh side buffer and
+   drained inside an opened block there: hoisted ahead of the statement, that
+   prelude ran even when the guard skipped the write, and before the receiver,
+   key and slot read. */
 static char *iow_guarded_rhs(Compiler *c, int v, int mode, Buf *b, int *open) {
-  *open = g_pre && subtree_has_side_effect(c, v);
-  if (*open) buf_puts(b, "{ ");
-  return iow_rhs(c, v, mode, *open ? b : NULL);
+  Buf cap = {0};
+  char *rhs = iow_rhs(c, v, mode, &cap);
+  *open = cap.p != NULL;
+  if (*open) { buf_puts(b, "{ "); buf_drain_to(&cap, b); }
+  return rhs;
 }
 /* The same for a Hash slot's value, converted as `h[k] = v` stores it
    (emit_hash_store_val): a boxed one unboxed to the Hash's value
@@ -25875,13 +25879,11 @@ static char *iow_guarded_rhs(Compiler *c, int v, int mode, Buf *b, int *open) {
 static char *iow_guarded_hash_rhs(Compiler *c, int v, TyKind rt, Buf *b, int *open, int *oset) {
   *oset = hash_store_oset(c, v, rt);
   if (!*oset && repr_of(c, v).kind != RK_BOXED) return iow_guarded_rhs(c, v, IOW_RHS_EXPR, b, open);
-  *open = g_pre && subtree_has_side_effect(c, v);
-  if (*open) buf_puts(b, "{ ");
-  Buf rb; memset(&rb, 0, sizeof rb);
-  Buf *sv = g_pre;
-  if (*open) g_pre = b;
+  Buf cap = {0}, rb = {0}, *sv = cg_pre_capture(&cap);
   emit_hash_store_val(c, v, rt, &rb);
-  g_pre = sv;
+  cg_pre_restore(sv);
+  *open = cap.p != NULL;
+  if (*open) { buf_puts(b, "{ "); buf_drain_to(&cap, b); }
   return rb.p ? rb.p : sp_xstrdup("");
 }
 /* The right side of a Hash slot's `||=` / `&&=` write, then the frozen
@@ -26393,8 +26395,8 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
        value drops it, and a key that can allocate has no holder at all: root
        the receiver when either can -- a call, a write -- and the key when it
        can allocate, as the op-assign form above does. */
-    buf_printf(b, "{ %s _t%d = ", c_type_name(rt), ta); emit_expr(c, recv, b);
-    buf_puts(b, "; ");
+    buf_puts(b, "{ ");
+    emit_captured_init(c, CE_EXPR, recv, c_type_name(rt), ta, b);
     { int ops[2] = { argv[0], v }; emit_index_recv_root(c, rt, id, recv, ops, 2, ta, 0, b); }
     /* a key that may be nil or of another class: held boxed, the read
        misses on it and a store converts it (hash_opw_okey) */
@@ -26402,15 +26404,19 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
     char rk[96], sk[64], tbn[24];
     snprintf(tbn, sizeof tbn, "_t%d", tb);
     if (ok) {
-      buf_printf(b, "sp_RbVal _t%d = ", tb); emit_boxed(c, argv[0], b); buf_puts(b, "; ");
+      emit_captured_init(c, CE_BOXED, argv[0], "sp_RbVal", tb, b);
       if (operand_may_allocate(c, argv[0]) || hash_key_box_beside_alloc(c, TY_POLY, argv[0], v)) { emit_gc_root_tmp(c, TY_POLY, tb, b); buf_puts(b, " "); }
       Buf kb; memset(&kb, 0, sizeof kb); emit_opw_okey_read(tbn, &kb);
       snprintf(rk, sizeof rk, "%s", kb.p ? kb.p : "sp_oint_nil()"); free(kb.p);
       snprintf(sk, sizeof sk, "sp_poly_hkey_i(_t%d)", tb);
     }
     else {
-      buf_printf(b, "%s _t%d = ", c_type_name(kt), tb); emit_hash_key(c, argv[0], kt, b);
-      buf_puts(b, "; ");
+      Buf kpre = {0}, kv = {0}, *svp = cg_pre_capture(&kpre);
+      emit_hash_key(c, argv[0], kt, &kv);
+      cg_pre_restore(svp);
+      buf_drain_to(&kpre, b);
+      buf_printf(b, "%s _t%d = %s; ", c_type_name(kt), tb, (kv.p && kv.p[0]) ? kv.p : (kt == TY_POLY ? "sp_box_nil()" : "0"));
+      free(kv.p);
       if ((operand_may_allocate(c, argv[0]) || hash_key_box_beside_alloc(c, kt, argv[0], v)) && needs_root(kt)) { emit_gc_root_tmp(c, kt, tb, b); buf_puts(b, " "); }
       snprintf(rk, sizeof rk, "_t%d", tb); snprintf(sk, sizeof sk, "_t%d", tb);
     }
@@ -26451,10 +26457,10 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
     const char *k = (rt == TY_POLY_ARRAY) ? "Poly" : array_kind(rt);
     if (!k) { unsupported(c, id, "index and/or write (array kind)"); return; }
     emit_indent(b, indent);
-    buf_printf(b, "{ %s _t%d = ", c_type_name(rt), ta); emit_expr(c, recv, b); buf_puts(b, "; ");
-    if (g_pre) { int ops[2] = { argv[0], v }; emit_index_recv_root(c, rt, id, recv, ops, 2, ta, 1, b); }
-    buf_printf(b, "sp_int _t%d = ", tb); emit_int_expr(c, argv[0], b);
-    buf_puts(b, "; ");
+    buf_puts(b, "{ ");
+    emit_captured_init(c, CE_EXPR, recv, c_type_name(rt), ta, b);
+    { int ops[2] = { argv[0], v }; emit_index_recv_root(c, rt, id, recv, ops, 2, ta, 1, b); }
+    emit_captured_init(c, CE_INT, argv[0], "sp_int", tb, b);
     /* int slots are nil only out of bounds (0 is truthy); ||= writes when
        nil, &&= when present. Compare with == / != to avoid `!x != NIL`. */
     switch (rt) {
@@ -26493,9 +26499,11 @@ void emit_index_and_or_write(Compiler *c, int id, Buf *b, int indent, int is_or)
      place of a refusal (#4531). */
   if (rt == TY_POLY) {
     emit_indent(b, indent);
-    buf_printf(b, "{ sp_RbVal _t%d = ", ta); emit_boxed(c, recv, b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_RbVal _t%d = ", ta, tb); emit_boxed(c, argv[0], b);
-    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); if (%ssp_poly_truthy(sp_poly_index_poly(_t%d, _t%d))) ",
+    buf_puts(b, "{ ");
+    emit_captured_init(c, CE_BOXED, recv, "sp_RbVal", ta, b);
+    buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); ", ta);
+    emit_captured_init(c, CE_BOXED, argv[0], "sp_RbVal", tb, b);
+    buf_printf(b, "SP_GC_ROOT_RBVAL(_t%d); if (%ssp_poly_truthy(sp_poly_index_poly(_t%d, _t%d))) ",
                tb, is_or ? "!" : "", ta, tb);
     int open = 0;
     char *rhs = iow_guarded_rhs(c, v, IOW_RHS_BOXED, b, &open);

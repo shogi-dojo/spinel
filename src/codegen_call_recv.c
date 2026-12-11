@@ -23,7 +23,7 @@ static const char *cbi_identity_refusal(Compiler *c, int id, int recv, TyKind rt
    analysis marks the call nullable): wrapped as never nil. */
 /* The value a raising arm yields in the slot of kind t: nil beside the value
    where the call's consumer takes the oint, raise_tail_value_c's otherwise */
-static const char *raise_tail_c(Compiler *c, int id, TyKind t) { return oint_kind(t) && node_is_oint(c, id) ? oint_nil(t) : raise_tail_value_c(c, t); }
+static const char *raise_tail_c(Compiler *c, int id, TyKind t) { return oint_kind(t) && repr_opt_producer(c, id) ? oint_nil(t) : raise_tail_value_c(c, t); }
 
 /* The value of the block a `fetch` or `delete` runs when it finds nothing, as
    `({ bind; leading statements; setup; value; })`. `bind` sets the block's
@@ -490,7 +490,7 @@ static int emit_literal_minmax(Compiler *c, int id, const char *name, int recv, 
   /* the extreme of values that are never nil is still answered through the
      oint form where the call's consumer asks for one (min can answer nil on
      other receivers) */
-  if (node_is_oint(c, id)) buf_printf(b, " %s(_t%d); })", oint_of(et), m);
+  if (repr_opt_producer(c, id)) buf_printf(b, " %s(_t%d); })", oint_of(et), m);
   else buf_printf(b, " _t%d; })", m);
   return 1;
 }
@@ -553,11 +553,11 @@ static const char *nil_sum_ck_text(Compiler *c, int recv, TyKind rt, int float_s
    element carries its nil) */
 static void emit_values_at_boxed(const char *an, const char *pe, const char *vg, int to, int tr, const char *val, Buf *b) {
   int k = ++g_tmp;
-  buf_printf(b, "{ sp_RbVal _e%d = sp_poly_frange_ix(%s); if (_e%d.tag == SP_TAG_OBJ && _e%d.cls_id == SP_BUILTIN_RANGE) {"
+  buf_printf(b, "{ sp_RbVal _v%d = %s; SP_GC_ROOT_RBVAL(_v%d); sp_RbVal _e%d = sp_poly_frange_ix(_v%d); if (_e%d.tag == SP_TAG_OBJ && _e%d.cls_id == SP_BUILTIN_RANGE) {"
                 " sp_Range _r%d = *(sp_Range *)_e%d.v.p; sp_int _n%d = sp_%sArray_length(_t%d);"
                 " sp_int _f%d = _r%d.first == INTPTR_MIN ? 0 : (_r%d.first < 0 ? _r%d.first + _n%d : _r%d.first);",
-             k, val, k, k, k, k, k, an, tr, k, k, k, k, k, k);
-  buf_printf(b, " if (_f%d < 0) sp_raise_cls(\"RangeError\", sp_sprintf(\"%%s out of range\", sp_poly_inspect(_e%d)));"
+             k, val, k, k, k, k, k, k, k, k, an, tr, k, k, k, k, k, k);
+  buf_printf(b, " if (_f%d < 0) sp_raise_cls(\"RangeError\", sp_sprintf(\"%%s out of range\", sp_poly_inspect(_v%d)));"
                 " sp_int _l%d = _r%d.last == INTPTR_MAX ? _n%d - 1 : ((_r%d.last < 0 ? _r%d.last + _n%d : _r%d.last) - (_r%d.excl ? 1 : 0));",
              k, k, k, k, k, k, k, k, k, k);
   buf_printf(b, " for (sp_int _k%d = _f%d; _k%d <= _l%d; _k%d++) %s(_t%d, sp_%sArray_%s(_t%d, _k%d)); }"
@@ -2607,7 +2607,7 @@ static int emit_kind_array_iter_call(Compiler *c, int id, Buf *b, const NodeTabl
       } else
         buf_printf(&fastv, "sp_%sArray_sum(%s, %s_t%d.v)", rt == TY_FLOAT_ARRAY ? "Float" : "Int", ar,
                    rt == TY_FLOAT_ARRAY && init_t == TY_INT ? "(sp_float)" : "", ts);
-      if (node_is_oint(c, id)) buf_printf(b, "_t%d.nil ? %s : %s(%s); })", ts, nilv.p, oint_of(st), fastv.p);
+      if (repr_opt_producer(c, id)) buf_printf(b, "_t%d.nil ? %s : %s(%s); })", ts, nilv.p, oint_of(st), fastv.p);
       else buf_printf(b, "_t%d.nil ? %s(%s) : %s; })", ts, oint_arg(st), nilv.p, fastv.p);
       free(nilv.p); free(fastv.p); free(ck.p); free(bx.p);
       { *out = 1; return 1; }
@@ -2677,7 +2677,7 @@ static void emit_kind_array_fetch(Compiler *c, int id, Buf *b, int recv, int arg
   /* an Integer or Float answer whose slot holds its nil (a default that
      can be nil: `fetch(*idx)`) is the oint: the element lifted, the
      default in its own oint form */
-  int fo = !boxed && oint_kind(et) && node_is_oint(c, id);
+  int fo = !boxed && oint_kind(et) && repr_opt_producer(c, id);
   /* (a String Array's read is its element's handle, as the raw read
      the node is takes it, else the bytes) */
   int hraw = typed_elem_read_raw(rt, id);
@@ -2933,7 +2933,7 @@ static int emit_kind_array_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       g_hc_cob_off--;
       int took = g_ck_done;
       g_ck_done = sv_done || took;
-      int lift = node_is_oint(c, id) && !took;
+      int lift = repr_opt_producer(c, id) && !took;
       hc_cob_mark(b, 0);
       if (lift) buf_printf(b, "%s(", oint_of(rt == TY_INT_ARRAY ? TY_INT : TY_FLOAT));
       buf_printf(b, "%s[", cd); emit_int_expr(c, argv[0], b); buf_puts(b, "]");
@@ -2952,7 +2952,7 @@ static int emit_kind_array_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       /* a read that can miss or meet a nil element is an oint (_oget); one
          the analysis proved in range and non-nil reads the plain element */
       TyKind ek = rt == TY_INT_ARRAY ? TY_INT : TY_FLOAT;
-      int oread = node_is_oint(c, id);
+      int oread = repr_opt_producer(c, id);
       /* in range by the loop's own test: the cached element itself -- lifted
          where the node answers an oint, which an array no nil can reach at
          run time never holds (elem_nil_reach: its own mark, a nil stored
@@ -3039,7 +3039,7 @@ static int emit_kind_array_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       if (rd) buf_puts(b, ")");
       { *out = 1; return 1; }
     }
-    int uo = (ty_is_num_array(rt)) && node_is_oint(c, id);
+    int uo = (ty_is_num_array(rt)) && repr_opt_producer(c, id);
     /* an oint unwrapped at once by its consumer (g_ck_node): the checked read */
     int uck = uo && g_ck_node == id;
     const char *uop = g_ck_op == g_ck_opnd ? NULL : g_ck_op;
@@ -3797,6 +3797,16 @@ static const char *fill_range_fn(TyKind t) {
   return t == TY_RANGE ? "sp_array_fill_range" : t == TY_FLOAT_RANGE ? "sp_array_fill_frange" : NULL;
 }
 
+/* A span ending past the end grows sp_<fk>Array _t<t> to _t<tn> with nils
+   before any store, as CRuby's fill resizes first: an empty span past the
+   end ((2...), 3, 0) grows it too. */
+static void emit_fill_grow(Buf *b, const char *fk, int t, int tn) {
+  int num = is_numeric_literal_tag(fk);
+  buf_printf(b, " if (_t%d > sp_%sArray_length(_t%d)) ", tn, fk, t);
+  emit_array_entry(b, fk, num ? "set_nil" : "set");
+  buf_printf(b, "(_t%d, _t%d - 1%s);", t, tn, num ? "" : sp_streq(fk, "Poly") ? ", sp_box_nil()" : ", NULL");
+}
+
 /* The stores of `fill(v, ...)`: slots _t<ts> (0 where ts < 0) up to _t<tn>
    of sp_<fk>Array _t<t> take _t<tv>, and the expression answers _t<t>. An
    Integer or Float Array storing a value that is never nil writes the span
@@ -3809,6 +3819,7 @@ static void emit_fill_stores(Buf *b, const char *fk, const char *fsfx, int t, in
   const char *fcls = sp_streq(fk, "Poly") ? "SP_BUILTIN_POLY_ARRAY" : sp_streq(fk, "Ptr") ? "SP_BUILTIN_PTR_ARRAY"
                    : array_frozen_cls(array_kind_ty(fk));
   if (fcls) buf_printf(b, " if (_t%d && _t%d->frozen) sp_raise_frozen_array_at(_t%d, %s);", t, t, t, fcls);
+  emit_fill_grow(b, fk, t, tn);
   if (!fsfx[0] && is_numeric_literal_tag(fk)) {
     buf_puts(b, " "); emit_array_entry(b, fk, "fill_span");
     buf_printf(b, "(_t%d, %s, _t%d, _t%d); _t%d; })", t, from, tn, tv, t);
@@ -3971,12 +3982,15 @@ static int emit_typed_array_call(Compiler *c, int id, Buf *b, const NodeTable *n
           /* an open or negative endpoint resolves against the length, the
              way Array#[] resolves it: read raw, an endless range ran to
              INTPTR_MAX and pushed until the process died (#3847) */
-          int trng = ++g_tmp, ti = ++g_tmp, tlen = ++g_tmp, tlo = ++g_tmp, thi = ++g_tmp;
-          buf_printf(b, "{ sp_Range _t%d = sp_range_ix(", trng); emit_expr(c, argv[a], b); buf_puts(b, ")");
+          int trng = ++g_tmp, ti = ++g_tmp, tlen = ++g_tmp, tlo = ++g_tmp, thi = ++g_tmp, traw = ++g_tmp;
+          buf_printf(b, "{ sp_Range _t%d = ", traw); emit_expr(c, argv[a], b);
+          buf_printf(b, "; sp_Range _t%d = sp_range_ix(_t%d)", trng, traw);
           buf_printf(b, "; sp_int _t%d = sp_%sArray_length(_t%d);", tlen, an, tr);
           buf_printf(b, " sp_int _t%d = _t%d.nobeg ? 0"
                         " : (_t%d.first < 0 ? _t%d.first + _t%d : _t%d.first);",
                      tlo, trng, trng, trng, tlen, trng);
+          buf_printf(b, " if (_t%d < 0) sp_raise_cls(\"RangeError\", sp_sprintf(\"%%s out of range\", sp_range_str(_t%d)));",
+                     tlo, traw);
           buf_printf(b, " sp_int _t%d = _t%d.noend ? _t%d - 1"
                         " : ((_t%d.last < 0 ? _t%d.last + _t%d : _t%d.last) - (_t%d.excl ? 1 : 0));",
                      thi, trng, tlen, trng, trng, tlen, trng, trng);
@@ -4182,6 +4196,12 @@ static int emit_typed_array_call(Compiler *c, int id, Buf *b, const NodeTable *n
                          buf_printf(g_pre, "; if (!_tl.nil) { if (_tl.v < 0) _tl.v = 0; _t%d = _t%d + _tl.v; } }", te, ts); }
         buf_puts(g_pre, "\n");
       }
+      emit_indent(g_pre, g_indent);
+      if (flive) {
+        buf_printf(g_pre, "sp_poly_arr_live_grow(_t%d, _t%d);\n", g_face_live_box, te);
+        g_face_live_used = 1;
+      }
+      else { emit_fill_grow(g_pre, fk, trecv, te); buf_puts(g_pre, "\n"); }
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "for (sp_int _t%d = _t%d; _t%d < _t%d; _t%d++) {\n", ti, ts, ti, te, ti);
       if (ip) {
@@ -5593,7 +5613,7 @@ int emit_array_call(Compiler *c, int id, Buf *b) {
         buf_puts(b, "), (void)("); emit_expr_for_effect(c, avI[0], b);
         buf_printf(b, "), sp_raise_cls(\"TypeError\", \"no implicit conversion of %s into Integer\"), ", knI);
         if (ty_is_nil_void_or_unknown(rtI)) buf_puts(b, "sp_box_nil()");
-        else if (oint_kind(rtI) && node_is_oint(c, id)) buf_puts(b, oint_nil(rtI));   /* the element read's oint */
+        else if (oint_kind(rtI) && repr_opt_producer(c, id)) buf_puts(b, oint_nil(rtI));   /* the element read's oint */
         else buf_puts(b, default_value_from_compiler(c, rtI));
         buf_puts(b, ")");
         return 1;
@@ -7046,7 +7066,7 @@ static int emit_hash_nilkey_read(Compiler *c, int id, const char *name, int recv
   if (is_aref && sp_streq(hn, "IntInt")) {
     char d[160]; snprintf(d, sizeof d, "((_t%d && !_t%d->default_nil) ? sp_oint_of(_t%d->default_v) : sp_oint_nil())", tr, tr, tr);
     if (cr.kind == RK_BOXED) buf_printf(b, "sp_box_oint(%s)", d);
-    else if (node_is_oint(c, id)) buf_puts(b, d);
+    else if (repr_opt_producer(c, id)) buf_puts(b, d);
     else buf_printf(b, "sp_oint_arg(%s)", d);
   }
   /* (one-String mode: the default is the handle the Hash holds; a raw
@@ -7062,7 +7082,7 @@ static int emit_hash_nilkey_read(Compiler *c, int id, const char *name, int recv
     /* a fetch whose hit answers an oint (a hash whose values may be nil,
        DESIGN.md D3b-ii) takes its default in that form too */
     if (cr.kind == RK_BOXED) emit_boxed(c, argv[1], b);
-    else if (oint_kind(ct) && node_is_oint(c, id)) emit_oint_expr(c, argv[1], ct, b);
+    else if (oint_kind(ct) && repr_opt_producer(c, id)) emit_oint_expr(c, argv[1], ct, b);
     else emit_expr(c, argv[1], b);
   }
   else if (ct == TY_POLY_ARRAY) buf_puts(b, "({ sp_PolyArray *_va = sp_PolyArray_new(); sp_PolyArray_push(_va, sp_box_nil()); _va; })");
@@ -7210,7 +7230,7 @@ static void emit_hash_fetch_default_tail(Compiler *c, int id, int dflt, const ch
     emit_oint_expr(c, dflt, TY_INT, b);
     buf_puts(b, ")"); oint_close(c, id, b);
   }
-  else if (oint_kind(vt) && node_is_oint(c, id)) {
+  else if (oint_kind(vt) && repr_opt_producer(c, id)) {
     /* a hash whose values may be nil: the hit with its nil, the default
        in its oint form (DESIGN.md D3b-ii) */
     if (ks[0]) buf_printf(b, "; sp_%sHash_has_key%s(_t%d, _t%d) ? sp_oint_of(sp_%sHash_get%s(_t%d, _t%d)) : ", hn, ks, th, tk, hn, ks, th, tk);
@@ -7718,7 +7738,7 @@ int emit_hash_call(Compiler *c, int id, Buf *b) {
              which the call's type (boxed) was given without reading */
           int mismatch = vt != TY_POLY && (bvt != vt || repr_of(c, id).kind == RK_BOXED);
           /* a hash whose values may be nil answers an oint (the node's form) */
-          int fvo = !mismatch && oint_kind(vt) && node_is_oint(c, id);
+          int fvo = !mismatch && oint_kind(vt) && repr_opt_producer(c, id);
           if (mismatch) {
             buf_printf(b, "; sp_%sHash_has_key%s(_t%d, _t%d) ? ", hn, ks, th, tk);
             char getexpr[128]; snprintf(getexpr, sizeof getexpr, "sp_%sHash_get%s(_t%d, _t%d)", hn, ks, th, tk);
@@ -10098,7 +10118,7 @@ static int int_arms_clamp_pow(Compiler *c, int id, Buf *b, const NodeTable *nt, 
   }
   /* a modulus that may be nil goes boxed, its nil with it: pow's own TypeError */
   else if (sp_streq(name, "pow") && argc == 2 &&
-           (repr_of(c, argv[1]).kind == RK_BOXED || (node_is_oint(c, argv[1]) && nullable_int_value(c, argv[1])))) {
+           (repr_of(c, argv[1]).kind == RK_BOXED || (repr_opt_producer(c, argv[1]) && nullable_int_value(c, argv[1])))) {
     buf_printf(b, "sp_powmod_arg(%s, ", r); emit_int_expr(c, argv[0], b); buf_puts(b, ", ");
     emit_boxed(c, argv[1], b); buf_puts(b, ")");
   }
@@ -10202,7 +10222,7 @@ static int int_arms_clamp_pow(Compiler *c, int id, Buf *b, const NodeTable *nt, 
       emit_boxed(c, argv[0], b); buf_puts(b, ")");
     }
     /* an argument that may be nil is equal to no Integer */
-    else if (a0 == TY_INT && node_is_oint(c, argv[0]) && nullable_int_value(c, argv[0])) {
+    else if (a0 == TY_INT && repr_opt_producer(c, argv[0]) && nullable_int_value(c, argv[0])) {
       int te = ++g_tmp;
       buf_printf(b, "({ sp_oint _t%d = ", te); emit_oint_expr(c, argv[0], TY_INT, b);
       buf_printf(b, "; !_t%d.nil && _t%d.v == (%s); })", te, te, r);
@@ -10274,7 +10294,7 @@ static int int_arms_round_divide(Compiler *c, int id, Buf *b, const NodeTable *n
         if (nd_float) buf_printf(b, "sp_float_arg_i(_t%d), ", tn);
         else buf_printf(b, "_t%d, ", tn);
         if (tm >= 0) buf_printf(b, "_t%d", tm); else buf_puts(b, "sp_box_nil()");
-        buf_puts(b, "); })");
+        buf_puts(b, repr_as_ty(c, id) == TY_POLY ? "); })" : ").v.i; })");
       }
     }
     else if (!sp_streq(name, "round")) {
@@ -10503,10 +10523,7 @@ static int int_arms_round_divide(Compiler *c, int id, Buf *b, const NodeTable *n
   }
   else if (sp_streq(name, "lcm") && argc == 1) { buf_printf(b, "sp_lcm(%s, ", r); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
   else if (sp_streq(name, "modulo") && argc == 1 && repr_as_ty(c, argv[0]) == TY_FLOAT) {
-    int tb = ++g_tmp;
-    buf_printf(b, "({ double _t%d = ", tb); emit_expr(c, argv[0], b);
-    buf_printf(b, "; (double)(%s) - _t%d * floor((double)(%s) / _t%d); })",
-               r, tb, r, tb);
+    buf_printf(b, "sp_fmod((double)(%s), ", r); emit_expr(c, argv[0], b); buf_puts(b, ")");
   }
   else if ((sp_streq(name, "modulo") || sp_streq(name, "%%")) && argc == 1 &&
            repr_as_ty(c, argv[0]) == TY_RATIONAL) {
@@ -10694,7 +10711,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
      argument, so a nil one is its ArgumentError, the receiver and the base
      run first */
   if (rt == TY_INT && sp_streq(name, "to_s") && argc == 1 && nt_ref(nt, id, "block") < 0 &&
-      a0 == TY_INT && cmp_operand_may_be_nil(c, recv) && node_is_oint(c, recv) &&
+      a0 == TY_INT && cmp_operand_may_be_nil(c, recv) && repr_opt_producer(c, recv) &&
       cplan_user(c, id).mi < 0 && cplan_user(c, id).dispatch == CP_NONE) {
     int tr = ++g_tmp, tb = ++g_tmp;
     buf_printf(b, "({ sp_oint _t%d = ", tr); emit_oint_expr(c, recv, TY_INT, b);
@@ -10738,7 +10755,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
     emit_strbuf_read_ref(c, recv, &rs);
   /* a receiver that can be nil is rendered as its unwrapped oint, never as
      the checked plain read: the `$N` arms take the oint back out of it */
-  if (!rs.p && (ty_is_int_or_float(rt)) && node_is_oint(c, recv)) {
+  if (!rs.p && (ty_is_int_or_float(rt)) && repr_opt_producer(c, recv)) {
     buf_printf(&rs, "%s(", oint_arg(rt)); emit_oint_expr(c, recv, rt, &rs); buf_puts(&rs, ")");
   }
   if (!rs.p) {
@@ -10889,7 +10906,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
     else if (emit_builtin_op_text(c, id, recv, TY_STRING, name, r, b)) ;
     /* a length is never nil: lifted where the call's slot holds its nil (a
        site of a call whose other receivers can answer nil) */
-    else if (is_len_alias(name) && argc == 0 && node_is_oint(c, id)) {
+    else if (is_len_alias(name) && argc == 0 && repr_opt_producer(c, id)) {
       buf_puts(b, "sp_oint_of("); str_arms_case_search(c, b, nt, name, recv, argc, argv, r); buf_puts(b, ")");
     }
     else if (str_arms_case_search(c, b, nt, name, recv, argc, argv, r)) ;
@@ -11046,6 +11063,8 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
        rows (builtin_ops.c) */
     else if (emit_builtin_op_text(c, id, recv, rt, name, r, b)) ;
     else if (is_round_family(name)) {
+      char opc = sp_streq(name, "truncate") ? 't' : name[0];
+      int md = !half_fn ? -1 : sp_streq(half_fn, "sp_round_half_even") ? 0 : sp_streq(half_fn, "sp_round_half_down") ? 2 : -1;
       if (nonlit) {
         /* The class depends on the runtime ndigits: Float when n > 0, Integer
            when n <= 0 (CRuby). Choose at runtime and return a boxed poly. */
@@ -11053,10 +11072,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         buf_printf(b, "({ sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b);
         buf_printf(b, "; double _t%d = (%s); (_t%d > 0)", tv, r, tn);
         buf_printf(b, " ? sp_box_float(sp_float_prec_op(_t%d, _t%d, %s))", tv, tn, precop);
-        buf_printf(b, " : ({ if (isinf(_t%d)) sp_raise_cls(\"FloatDomainError\", _t%d > 0 ? \"Infinity\" : \"-Infinity\");"
-                      " if (isnan(_t%d)) sp_raise_cls(\"FloatDomainError\", \"NaN\");"
-                      " double _f = pow(10, (double)(-_t%d)); sp_box_int(isinf(_f) ? 0 : sp_float_fit_i(%s(_t%d / _f) * _f)); }); })",
-                   tv, tv, tv, tn, cfn, tv);
+        buf_printf(b, " : sp_float_round_digits_v('%c', _t%d, _t%d, %d); })", opc, tv, tn, md);
       }
       /* round takes the tie-break mode as the others do (#3647). A nonzero
          value that rounds to zero is +0.0 where CRuby's underflow guard
@@ -11066,12 +11082,9 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       else if (ndig > 0)
         buf_printf(b, "sp_float_prec_op((%s), %d, %s)", r, ndig, precop);
       else if (ndig < 0) {  /* round to a power of ten left of the decimal -> Integer */
-        int tg = ++g_tmp;
-        buf_printf(b, "({ double _t%d = (%s);"
-                      " if (isinf(_t%d)) sp_raise_cls(\"FloatDomainError\", _t%d > 0 ? \"Infinity\" : \"-Infinity\");"
-                      " if (isnan(_t%d)) sp_raise_cls(\"FloatDomainError\", \"NaN\");"
-                      " double _f = pow(10, %d); sp_float_fit_i(%s(_t%d / _f) * _f); })",
-                   tg, r, tg, tg, tg, -ndig, cfn, tg);
+        buf_printf(b, "%s('%c', (%s), %d, %d)",
+                   repr_of(c, id).kind == RK_BOXED ? "sp_float_round_digits_v" : "sp_float_round_digits_i",
+                   opc, r, ndig, md);
       }
       else {
         int tg = ++g_tmp;
@@ -11318,7 +11331,7 @@ static int emit_scalar_recv_arms(Compiler *c, int id, Buf *b, const NodeTable *n
         emit_boxed(c, argv[0], b); buf_puts(b, ")");
       }
       /* an argument that may be nil is equal to no Float */
-      else if (a0 == TY_FLOAT && node_is_oint(c, argv[0]) && nullable_int_value(c, argv[0])) {
+      else if (a0 == TY_FLOAT && repr_opt_producer(c, argv[0]) && nullable_int_value(c, argv[0])) {
         int te = ++g_tmp;
         buf_printf(b, "({ sp_ofloat _t%d = ", te); emit_oint_expr(c, argv[0], TY_FLOAT, b);
         buf_printf(b, "; !_t%d.nil && _t%d.v == (%s); })", te, te, r);
@@ -11558,7 +11571,7 @@ static void setter_value_close(Compiler *c, int id, TyKind vt, int so, Buf *b, i
     /* the oint: boxed with its nil, as it is where the consumer takes the
        oint, unwrapped for a plain one */
     if (repr_of(c, id).kind == RK_BOXED) buf_printf(b, "%s(_t%d)", oint_box(vt), tv);
-    else if (node_is_oint(c, id) || repr_has_opt(c, id)) buf_printf(b, "_t%d", tv);
+    else if (repr_opt_producer(c, id) || repr_has_opt(c, id)) buf_printf(b, "_t%d", tv);
     else buf_printf(b, "%s(_t%d)", oint_arg(vt), tv);
   }
   else if (repr_of(c, id).kind == RK_BOXED && vt != TY_POLY) {
@@ -13034,9 +13047,9 @@ static int emit_struct_recv_call(Compiler *c, int id, Buf *b, const NodeTable *n
       else if (argc == 1 && oint_kind(mt) && ivar_has_nilbit(c, (int)(sc - c->classes), mi)) {
         char objp[40]; snprintf(objp, sizeof objp, "_t%d->", t);
         char bit[400]; ivar_nilbit_test(c, (int)(sc - c->classes), mi, objp, bit, sizeof bit);
-        if (!node_is_oint(c, id)) buf_printf(b, "%s(", oint_arg(mt));
+        if (!repr_opt_producer(c, id)) buf_printf(b, "%s(", oint_arg(mt));
         buf_printf(b, "((%s){ %s, (%s) != 0 })", oint_ctype(mt), fld, bit);
-        if (!node_is_oint(c, id)) buf_puts(b, ")");
+        if (!repr_opt_producer(c, id)) buf_puts(b, ")");
       }
       else if (argc == 1) buf_puts(b, fld);
       else if (ty_is_hash(mt) && argc == 2) {
@@ -13197,7 +13210,7 @@ static int emit_struct_recv_call(Compiler *c, int id, Buf *b, const NodeTable *n
         TyKind mt = sc->ivar_types[mi];
         char ot[600]; snprintf(ot, sizeof ot, "((%s){ _t%d->iv_%s, (%s) != 0 })", oint_ctype(mt), t, iv_c(sc->ivars[mi] + 1), bit);
         if (repr_of(c, id).kind == RK_BOXED) buf_printf(b, "%s(%s); })", oint_box(mt), ot);
-        else if (node_is_oint(c, id)) buf_printf(b, "%s; })", ot);
+        else if (repr_opt_producer(c, id)) buf_printf(b, "%s; })", ot);
         else buf_printf(b, "%s(%s); })", oint_arg(mt), ot);
       }
       else buf_printf(b, "_t%d->iv_%s; })", t, iv_c(sc->ivars[mi] + 1));
@@ -14121,7 +14134,7 @@ int emit_object_call(Compiler *c, int id, Buf *b) {
       }
     }
     if (ty_is_object(rt) &&
-        (sp_streq(name, "methods") || sp_streq(name, "public_methods") ||
+        (sp_streq(name, "methods") || sp_streq(name, "public_methods") || sp_streq(name, "private_methods") ||
          sp_streq(name, "singleton_methods")) &&
         an_object_methods_all_arg(c, ty_object_class(rt), argc, argv) >= 0 &&
         emit_object_methods_reflection(c, id, recv, ty_object_class(rt), name,
@@ -14260,7 +14273,7 @@ int emit_object_call(Compiler *c, int id, Buf *b) {
         int ovk = rdc >= 0 ? rdc : cid;
         char ovivn[300]; snprintf(ovivn, sizeof ovivn, "@%s", rn2);
         int oviv = comp_ivar_index(&c->classes[ovk], ovivn);
-        int ov_oint = oviv >= 0 && node_is_oint(c, id) && ivar_has_nilbit(c, ovk, oviv);
+        int ov_oint = oviv >= 0 && repr_opt_producer(c, id) && ivar_has_nilbit(c, ovk, oviv);
         if (ov_oint) {
           char objp[320], bit[400];
           snprintf(objp, sizeof objp, "(%s)->", ovs.p);
@@ -14297,7 +14310,7 @@ int emit_object_call(Compiler *c, int id, Buf *b) {
       }
       /* a field with a nil bit is read with it where the call's consumer
          wants the oint (node_is_oint answers the reader by that bit) */
-      if (rdiv >= 0 && node_is_oint(c, id) &&
+      if (rdiv >= 0 && repr_opt_producer(c, id) &&
           ivar_has_nilbit(c, rdc >= 0 ? rdc : cid, rdiv)) {
         int rcls = rdc >= 0 ? rdc : cid;
         TyKind rivt = c->classes[rcls].ivar_types[rdiv];
@@ -15414,7 +15427,7 @@ static int emit_float_range_call(Compiler *c, int id, const NodeTable *nt, const
       int as_int2 = repr_as_ty(c, id) == TY_INT;
       buf_printf(b, "({ sp_FloatRange _t%d = ", tr); emit_expr(c, recv, b);
       /* an omitted end: #end is nil and #last the RangeError, as CRuby */
-      if (as_int2 && node_is_oint(c, id)) buf_printf(b, "; sp_oint_of((sp_int)_t%d.last); })", tr);
+      if (as_int2 && repr_opt_producer(c, id)) buf_printf(b, "; sp_oint_of((sp_int)_t%d.last); })", tr);
       else if (as_int2) buf_printf(b, "; (sp_int)_t%d.last; })", tr);
       else {
         /* #end answers the endpoint with its nil (an endless range);
@@ -15436,7 +15449,7 @@ static int emit_float_range_call(Compiler *c, int id, const NodeTable *nt, const
       buf_printf(b, "({ sp_FloatRange _t%d = ", tr); emit_expr(c, recv, b);
       buf_puts(b, "; ");
       /* an Integer end: its nil (an empty range) kept where the consumer takes the oint */
-      if (as_int && node_is_oint(c, id))
+      if (as_int && repr_opt_producer(c, id))
         buf_printf(b, "sp_ofloat _m%d = sp_frange_max_v(_t%d); _m%d.nil ? sp_oint_nil() : sp_oint_of((sp_int)_m%d.v); })", tr, tr, tr, tr);
       else if (as_int) buf_printf(b, "(sp_int)sp_ofloat_arg(sp_frange_max_v(_t%d)); })", tr);
       else { oint_open(c, id, TY_FLOAT, b); buf_printf(b, "sp_frange_max_v(_t%d)", tr); oint_close(c, id, b); buf_puts(b, "; })"); }
@@ -16060,7 +16073,7 @@ int emit_range_call(Compiler *c, int id, Buf *b) {
           if (argc == 0 && repr_as_ty(c, id) == TY_FLOAT) {
             /* `x..Float::INFINITY`: the literal named the bound the int range can
                only record as "unbounded" -- answer the Float itself (#3670) */
-            buf_puts(b, node_is_oint(c, id) ? "sp_ofloat_of(HUGE_VAL)" : "HUGE_VAL"); (void)t;   /* never nil */
+            buf_puts(b, repr_opt_producer(c, id) ? "sp_ofloat_of(HUGE_VAL)" : "HUGE_VAL"); (void)t;   /* never nil */
           } else if (({ int _rr = nt_paren_single(c->nt, recv);
                         int _re = _rr >= 0 && nt_kind(nt, _rr) == NK_RangeNode ? nt_ref(nt, _rr, "right") : -2;
                         _rr >= 0 && nt_kind(nt, _rr) == NK_RangeNode && (_re < 0 || nt_kind(nt, _re) == NK_NilNode); })) {
@@ -16797,7 +16810,7 @@ static TyKind emit_face_arm(Compiler *c, int id, unsigned kind, unsigned flags, 
      comes back as its oint: a poly slot boxes the nil, a plain one unwraps
      it where it is read */
   int sfo = g_face_oint_id, sfg = g_face_oint_got;
-  int keep_o = (ty_is_int_or_float(nat)) && !node_is_oint(c, id);
+  int keep_o = (ty_is_int_or_float(nat)) && !repr_opt_producer(c, id);
   if (keep_o) { g_face_oint_id = id; g_face_oint_got = 0; }
   /* ...and an owner's search that answers its oint whatever the slot (a
      String's byteindex, sp_str_byteindex): asked with the call read as the
@@ -16805,7 +16818,7 @@ static TyKind emit_face_arm(Compiler *c, int id, unsigned kind, unsigned flags, 
      where the call itself is poly (another class's method of the name
      widened it) */
   int arm_o = 0;
-  if (keep_o) { int vi = view_push(c, id, nat); arm_o = node_is_oint(c, id); view_pop(c, vi); }
+  if (keep_o) { int vi = view_push(c, id, nat); arm_o = repr_opt_producer(c, id); view_pop(c, vi); }
   /* ...and the reverse: a call whose slot holds an Integer or Float with its
      nil (the program's method of the name answers one) over an owner that
      answers the plain scalar (Random#seed beside a user reader `seed`) is
@@ -16876,7 +16889,7 @@ static TyKind emit_face_arm(Compiler *c, int id, unsigned kind, unsigned flags, 
      not box or convert a pointer/struct default as `nat`. */
   if (strncmp(call, "({ ", 3) == 0 && strstr(call, "sp_raise_cls(") != NULL) {
     TyKind slot = repr_as_ty(c, id);
-    const char *dv = oint_kind(slot) && node_is_oint(c, id) ? oint_nil(slot)
+    const char *dv = oint_kind(slot) && repr_opt_producer(c, id) ? oint_nil(slot)
                    : slot == TY_NIL ? "NULL" : default_value_from_compiler(c, slot);
     if (dv && *dv) {
       char tail[64];
@@ -17872,7 +17885,7 @@ static int emit_poly_call0_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
       }
     }
     if (!has_user_cnt && cblk < 0) {
-      int lo = node_is_oint(c, id);
+      int lo = repr_opt_producer(c, id);
       if (box_cls_fb) buf_puts(b, "sp_box_int(");
       buf_puts(b, lo ? "sp_oint_of(sp_poly_count(" : "sp_poly_count("); emit_expr(c, recv, b);
       buf_puts(b, lo ? "))" : ")");
@@ -18371,7 +18384,7 @@ static int emit_poly_index_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       /* an Integer or a Float that may be nil goes boxed, nil and all: read
          as the plain number it lost the nil, and the call answered that
          number where the method's value is the nilable one (#8769) */
-      int o_rhs = !nil_rhs && !unk_rhs && (ty_is_int_or_float(at)) && node_is_oint(c, argv[0]);
+      int o_rhs = !nil_rhs && !unk_rhs && (ty_is_int_or_float(at)) && repr_opt_producer(c, argv[0]);
       if (o_rhs) unk_rhs = 1;
       /* a String argument that is a handle is held as it,
          the dispatch's poly_arg_storage, and each arm stores it */
@@ -18439,7 +18452,7 @@ static int emit_poly_index_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       else if (at_h)
         buf_printf(b, " } (_t%d ? sp_String_cstr(_t%d) : NULL); })", tval, tval);
       /* the boxed nilable number answers as the call is read */
-      else if (o_rhs && node_is_oint(c, id))
+      else if (o_rhs && repr_opt_producer(c, id))
         buf_printf(b, " } %s(_t%d); })", oint_unbox(at), tval);
       else if (o_rhs && repr_of(c, id).kind != RK_BOXED) {
         char tn[32]; snprintf(tn, sizeof tn, "_t%d", tval);
@@ -18661,7 +18674,7 @@ static int emit_poly_index_call(Compiler *c, int id, Buf *b, const NodeTable *nt
        call the entry (bound method / int array) for an unboxed int result. */
     if (repr_as_ty(c, id) == TY_INT) {
       /* a read that can miss answers its nil where the consumer takes the oint */
-      buf_puts(b, node_is_oint(c, id) ? "sp_poly_index_oint(" : "sp_poly_index_int("); emit_expr(c, recv, b);
+      buf_puts(b, repr_opt_producer(c, id) ? "sp_poly_index_oint(" : "sp_poly_index_int("); emit_expr(c, recv, b);
       buf_puts(b, ", "); emit_int_expr(c, argv[0], b); buf_puts(b, ")");
       { *out = 1; return 1; }
     }
@@ -19827,7 +19840,7 @@ static int emit_poly_numeric_call(Compiler *c, int id, Buf *b, const NodeTable *
       int bx = repr_of(c, id).kind == RK_BOXED;
       /* ...and as the oint where it took the Integer with its nil (a user
          `count` answering a nilable Integer, #8716) */
-      int ob = !bx && node_is_oint(c, id);
+      int ob = !bx && repr_opt_producer(c, id);
       if (bx) buf_puts(b, "sp_box_int(");
       else if (ob) buf_puts(b, "sp_oint_of(");
       buf_puts(b, "sp_poly_count_val("); emit_expr(c, recv, b);
@@ -20419,6 +20432,7 @@ static int emit_poly_pre_face_call(Compiler *c, int id, const NodeTable *nt, con
     { "compare_by_identity", PPF_COMPARE_BY_ID, 0, -1, NULL,                  0 },
     { "methods",             PPF_METHODS_REFL,  0,  1, NULL,                  0 },
     { "public_methods",      PPF_METHODS_REFL,  0,  1, NULL,                  0 },
+    { "private_methods",     PPF_METHODS_REFL,  0,  1, NULL,                  0 },
     { "singleton_methods",   PPF_METHODS_REFL,  0,  1, NULL,                  0 },
     { "constants",           PPF_CONSTANTS,     0,  1, NULL,                  0 },
     { "class_variables",     PPF_CLASS_VARS,    0,  0, NULL,                  0 },
@@ -20464,7 +20478,7 @@ static int emit_poly_pre_face_call(Compiler *c, int id, const NodeTable *nt, con
       unsupported(c, id, "Hash#compare_by_identity (identity-keyed hashing)");
       break;
     case PPF_METHODS_REFL:
-      /* obj.methods / public_methods / singleton_methods on a boxed receiver: the
+      /* obj.methods / public_methods / private_methods / singleton_methods on a boxed receiver: the
          list of whichever class of the program it is an instance of
          (emit_poly_object_methods_reflection); anything else is the
          NoMethodError CRuby raises */
@@ -21709,9 +21723,11 @@ int emit_poly_call(Compiler *c, int id, Buf *b) {
        methods with the instance methods, also for a receiver the walk leaves
        unbounded (cplan_boxed_cmethod): the Regexp's arm alone raised
        NoMethodError for the class) */
-    if (want_rx && !native_owns && !poly_recv_cls_method_owns(c, id, name) &&
+    int cls_owns = !g_poly_builtin_arm && g_cls_tag_skip != id && poly_recv_cls_method_owns(c, id, name);
+    if (want_rx && !native_owns && !cls_owns &&
+        !g_poly_builtin_arm && g_cls_tag_skip != id &&
         cplan_boxed_own_arm(c, name, argc) && cplan_boxed_cmethod(c, id, name)) want_rx = 0;
-    if (want_rx && (native_owns || poly_recv_cls_method_owns(c, id, name))) {
+    if (want_rx && (native_owns || cls_owns)) {
       want_rx = 0;
       if (nt_kind(nt, recv) == NK_LocalVariableReadNode && repr_of(c, id).kind == RK_BOXED) {
         int trx = ++g_tmp;

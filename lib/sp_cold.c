@@ -92,7 +92,7 @@ char*b=sp_str_alloc((size_t)_sp_n);memcpy(b,src,(size_t)_sp_n);free(big);return 
    -2 for precision/body-size overflow). */
 static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int nonzero,
                            const char *digits0, int dn0, char *out, size_t osz) {
-  int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
+  int base = (conv == 'd' || conv == 'i') ? 10 : (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
   int upper = (conv == 'X' || conv == 'B');
   char topd = (char)(base == 8 ? '7' : base == 2 ? '1' : (upper ? 'F' : 'f'));
   /* parse "%<flags><width>.<prec>b" out of spec[0..sl-1] (spec[sl-1] == conv) */
@@ -121,7 +121,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
       prec = (prec * 10) + d;
     }
   }
-  int twos = neg && !f_plus && !f_space;
+  int twos = neg && !f_plus && !f_space && base != 10;
   /* precision: minimum digit count. The ".." body counts as 2 toward it and pads
      with sign digits; signed magnitude pads with 0. */
   int t2 = 0;
@@ -143,7 +143,7 @@ static int fmt_binary_emit(const char *spec, size_t sl, char conv, int neg, int 
       else if ((t2 ? padc : digits0[0]) != '0') prefix0 = '0';
     }
   }
-  else if (f_hash && nonzero) {
+  else if (f_hash && nonzero && base != 10) {
     prefix0 = '0';
     prefix1 = (base == 2) ? (upper ? 'B' : 'b') : (upper ? 'X' : 'x');
   }
@@ -253,7 +253,7 @@ int sp_fmt_binary(const char *spec, size_t sl, char conv, long long val,
    a word of the number (mruby b9aa4d679). */
 int sp_fmt_binary_big(const char *spec, size_t sl, char conv, const char *mag,
                       char *out, size_t osz) {
-  int base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
+  int base = (conv == 'd' || conv == 'i') ? 10 : (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 2;
   int upper = (conv == 'X' || conv == 'B');
   char topd = (char)(base == 8 ? '7' : base == 2 ? '1' : (upper ? 'F' : 'f'));
   int neg = mag[0] == '-';
@@ -264,7 +264,7 @@ int sp_fmt_binary_big(const char *spec, size_t sl, char conv, const char *mag,
     else if (spec[i] == ' ') f_space = 1;
     else if (spec[i] != '-' && spec[i] != '#' && spec[i] != '0') break;
   }
-  int twos = neg && !f_plus && !f_space;
+  int twos = neg && !f_plus && !f_space && base != 10;
   size_t ml_u = strlen(mag);
   if (ml_u > (size_t)(INT_MAX - 2)) return -2;
   int ml = (int)ml_u;
@@ -355,8 +355,9 @@ static char *sp_file_slashes(const char *s) {
 #endif
 
 /* File.expand_path(path[, base]): absolute, `.`/`..`/`//`-normalized path.
-   Depends only on sp_alloc.h + libc; no program-generated symbols. */
-const char *sp_file_expand_path(const char *path, const char *base) { sp_file_path_nil(path);
+   Depends only on sp_alloc.h + libc; no program-generated symbols.
+   File.absolute_path (tilde 0) keeps a leading "~" as a name. */
+static const char *sp_file_expand_path_tilde(const char *path, const char *base, int tilde) { sp_file_path_nil(path);
   const char *home = getenv("HOME");
 #if defined(_WIN32)
   /* Windows: a backslash separates too, and the answer spells it as a
@@ -376,11 +377,11 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
      allocated. */
   const char *parts[5] = { NULL, NULL, NULL, NULL, NULL };
   char *cwd = NULL;
-  const char *urest, *uhome = sp_file_tilde_home(path, &urest);
+  const char *urest, *uhome = tilde ? sp_file_tilde_home(path, &urest) : NULL;
   if (uhome) {   /* ~user */
     parts[0] = uhome; parts[1] = urest;
   }
-  else if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
+  else if (tilde && path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
     parts[0] = home; parts[1] = path + 1;
   }
 #if defined(_WIN32)
@@ -392,11 +393,11 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
   }
   else {
     if (base && base[0]) {
-      const char *brest, *bhome = sp_file_tilde_home(base, &brest);
+      const char *brest, *bhome = tilde ? sp_file_tilde_home(base, &brest) : NULL;
       if (bhome) {   /* ~user */
         parts[0] = bhome; parts[1] = brest;
       }
-      else if (base[0] == '~' && (base[1] == '\0' || base[1] == '/')) {
+      else if (tilde && base[0] == '~' && (base[1] == '\0' || base[1] == '/')) {
         parts[0] = home; parts[1] = base + 1;
       }
 #if defined(_WIN32)
@@ -479,6 +480,8 @@ const char *sp_file_expand_path(const char *path, const char *base) { sp_file_pa
 #endif
   return out;
 }
+const char *sp_file_expand_path(const char *path, const char *base) { return sp_file_expand_path_tilde(path, base, 1); }
+const char *sp_file_absolute_path(const char *path, const char *base) { return sp_file_expand_path_tilde(path, base, 0); }
 
 /* File.readlink(path): the symlink target as a fresh spinel string (#3005) */
 const char *sp_file_readlink(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
@@ -519,6 +522,11 @@ static void sp_str_to_c_zero_den(const char *dp, double d) {
     sp_raise_cls("ZeroDivisionError", "divided by 0");
   }
 }
+/* A run of digits, a single '_' allowed between two of them ("1_000"). */
+static const char *sp_c_digits(const char *q) {
+  while (*q >= '0' && *q <= '9') { q++; if (*q == '_' && q[1] >= '0' && q[1] <= '9') q++; }
+  return q;
+}
 /* One number of a Complex string, by Ruby's syntax: digits, a fraction
    (".5" too) and an exponent. strtod also reads "nan", "inf", "infinity",
    hex ("0x10") and a trailing "." ("1."), none of which Ruby's Complex()
@@ -527,18 +535,19 @@ static double sp_c_num(const char *p, char **end) {
   const char *q = p;
   if (*q == '+' || *q == '-') q++;
   const char *d = q;
-  while (*q >= '0' && *q <= '9') q++;
-  if (*q == '.' && q[1] >= '0' && q[1] <= '9') { q++; while (*q >= '0' && *q <= '9') q++; }
+  q = sp_c_digits(q);
+  if (*q == '.' && q[1] >= '0' && q[1] <= '9') q = sp_c_digits(q + 1);
   else if (q == d) { *end = (char *)p; return 0.0; }
   if (*q == 'e' || *q == 'E') {
     const char *e = q + 1;
     if (*e == '+' || *e == '-') e++;
-    if (*e >= '0' && *e <= '9') { while (*e >= '0' && *e <= '9') e++; q = e; }
+    if (*e >= '0' && *e <= '9') q = sp_c_digits(e);
   }
-  size_t n = (size_t)(q - p);
+  size_t n = (size_t)(q - p), k = 0;
   char sb[64], *buf = n < sizeof sb ? sb : (char *)malloc(n + 1);
   if (!buf) sp_raise_cls("NoMemoryError", "failed to allocate memory");
-  memcpy(buf, p, n); buf[n] = '\0';
+  for (const char *c = p; c < q; c++) if (*c != '_') buf[k++] = *c;
+  buf[k] = '\0';
   double v = strtod(buf, NULL);
   if (buf != sb) free(buf);
   *end = (char *)q;
@@ -937,8 +946,11 @@ static int sp_glob_sorted = 1;   /* sort: false turns the per-directory sort off
 typedef int (*sp_brace_fn)(const char *pattern, void *ctx);
 static int sp_brace_expand(const char *pattern, int escape, int unclosed_fails, sp_brace_fn each, void *ctx);
 
-static int sp_glob_name_cmp(const void *x, const void *y) {
-  return strcmp(*(char *const *)x, *(char *const *)y);
+typedef struct { size_t off; unsigned char dtype; } sp_glob_ent;
+static SP_TLS const char *sp_glob_sort_arena = NULL;
+static int sp_glob_ent_cmp(const void *x, const void *y) {
+  const char *a = sp_glob_sort_arena;
+  return strcmp(a + ((const sp_glob_ent *)x)->off, a + ((const sp_glob_ent *)y)->off);
 }
 
 /* Whether a component holds a brace an escape does not take */
@@ -1014,6 +1026,21 @@ static int sp_glob_brace_match(const char *pattern, void *ctx) {
   return sp_glob_comp_match(pattern, ((sp_glob_brace_name *)ctx)->name) || sp_glob_bad;
 }
 
+static inline char *sp_glob_join_fspath(char *stack_buf, size_t stack_cap,
+                                        const char *dir, size_t dir_len,
+                                        const char *sep, size_t sep_len,
+                                        const char *name, size_t name_len) {
+  if (dir_len > SIZE_MAX - sep_len - 1 || name_len > SIZE_MAX - dir_len - sep_len - 1)
+    sp_oom_die();
+  size_t need = dir_len + sep_len + name_len + 1;
+  char *dst = need <= stack_cap ? stack_buf : (char *)malloc(need);
+  if (!dst) sp_oom_die();
+  memcpy(dst, dir, dir_len);
+  memcpy(dst + dir_len, sep, sep_len);
+  memcpy(dst + dir_len + sep_len, name, name_len + 1);
+  return dst;
+}
+
 /* `fsdir` is the path the visit is at ("" is the process's own directory),
    `outpath` how an answer there is spelled; `known`: 1 when the readdir
    that named the path saw it exist */
@@ -1065,27 +1092,52 @@ static void sp_glob_helper(const sp_glob_pat *g, const char *fsdir, const char *
     DIR *d = opendir(fsdir[0] ? fsdir : ".");
     if (!d) return;
     int fold = sp_glob_dir_folds(fsdir);
-    char **names = NULL;
+    sp_glob_ent *ents = NULL;
     size_t n = 0, cap = 0;
+    char *arena = NULL;
+    size_t alen = 0, acap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
       const char *name = e->d_name;
       if (name[0] == '.' && name[1] == '.' && name[2] == 0) continue;
+      size_t nlen = strlen(name) + 1;
       if (n == cap) {
-        cap = cap ? cap * 2 : 16;
-        char **grown = (char **)realloc(names, cap * sizeof(char *));
-        if (!grown) sp_oom_die();
-        names = grown;
+        size_t ncap = cap ? cap * 2 : 16;
+        sp_glob_ent *grown = (sp_glob_ent *)realloc(ents, ncap * sizeof(sp_glob_ent));
+        if (!grown) { closedir(d); free(ents); free(arena); sp_oom_die(); }
+        ents = grown;
+        cap = ncap;
       }
-      names[n] = strdup(name);
-      if (!names[n]) sp_oom_die();
+      if (alen + nlen > acap) {
+        size_t nacap = acap ? acap * 2 : 256;
+        while (nacap < alen + nlen) nacap *= 2;
+        char *agrown = (char *)realloc(arena, nacap);
+        if (!agrown) { closedir(d); free(ents); free(arena); sp_oom_die(); }
+        arena = agrown;
+        acap = nacap;
+      }
+      memcpy(arena + alen, name, nlen);
+      ents[n].off = alen;
+#if defined(DT_DIR) && defined(DT_UNKNOWN)
+      ents[n].dtype = (unsigned char)e->d_type;
+#else
+      ents[n].dtype = 0;
+#endif
+      alen += nlen;
       n++;
     }
     closedir(d);
-    if (sp_glob_sorted && n > 1) qsort(names, n, sizeof(char *), sp_glob_name_cmp);
+    if (sp_glob_sorted && n > 1) {
+      sp_glob_sort_arena = arena;
+      qsort(ents, n, sizeof(sp_glob_ent), sp_glob_ent_cmp);
+    }
     int lim = sp_glob_dotmatch ? 2 : 1;
+    size_t prefix_len = strlen(prefix);
+    size_t fsdir_len = strlen(fsdir);
+    const char *fssep = SP_GLOB_SEP(fsdir);
+    size_t fssep_len = strlen(fssep);
     for (size_t k = 0; k < n && !sp_glob_bad; k++) {
-      const char *name = names[k];
+      const char *name = arena + ents[k].off;
       int dotfile = 0;
       if (name[0] == '.') {
         dotfile = 1;
@@ -1095,13 +1147,26 @@ static void sp_glob_helper(const sp_glob_pat *g, const char *fsdir, const char *
           dotfile = 2;
         }
       }
-      snprintf(fspath, sizeof fspath, "%s%s%s", fsdir, SP_GLOB_SEP(fsdir), name);
       /* a path longer than the walk spells is no answer, not a truncated one */
-      if ((size_t)snprintf(outp, sizeof outp, "%s%s", prefix, name) >= sizeof outp) continue;
+      size_t name_len = strlen(name);
+      if (prefix_len + name_len >= sizeof outp) continue;
+      char *fsp = NULL;
       int realdir = 0;
       if (recursive && dotfile < lim) {
+#if defined(DT_DIR) && defined(DT_UNKNOWN)
+        unsigned char dt = ents[k].dtype;
+        if (dt == DT_DIR) realdir = 1;
+        else if (dt != DT_UNKNOWN) realdir = 0;
+        else {
+          fsp = sp_glob_join_fspath(fspath, sizeof fspath, fsdir, fsdir_len, fssep, fssep_len, name, name_len);
+          struct stat lst;
+          realdir = lstat(fsp, &lst) == 0 && S_ISDIR(lst.st_mode);
+        }
+#else
+        fsp = sp_glob_join_fspath(fspath, sizeof fspath, fsdir, fsdir_len, fssep, fssep_len, name, name_len);
         struct stat lst;
-        realdir = lstat(fspath, &lst) == 0 && S_ISDIR(lst.st_mode);
+        realdir = lstat(fsp, &lst) == 0 && S_ISDIR(lst.st_mode);
+#endif
       }
       sp_glob_mask next = 0;
       for (int i = 0; i < g->ncomp && !sp_glob_bad; i++) {
@@ -1120,11 +1185,17 @@ static void sp_glob_helper(const sp_glob_pat *g, const char *fsdir, const char *
         }
         else if (sp_glob_comp_match(g->comps[q], name)) next |= 1ULL << (q + 1);
       }
+      if (!sp_glob_bad && next) {
+        if (!fsp) fsp = sp_glob_join_fspath(fspath, sizeof fspath, fsdir, fsdir_len, fssep, fssep_len, name, name_len);
+        memcpy(outp, prefix, prefix_len);
+        memcpy(outp + prefix_len, name, name_len + 1);
+        sp_glob_helper(g, fsp, outp, next, 1, 1);
+      }
+      if (fsp && fsp != fspath) free(fsp);
       if (sp_glob_bad) break;
-      if (next) sp_glob_helper(g, fspath, outp, next, 1, 1);
     }
-    for (size_t k = 0; k < n; k++) free(names[k]);
-    free(names);
+    free(ents);
+    free(arena);
   }
   else if (plain) {
     sp_glob_mask left = set;
@@ -1342,8 +1413,15 @@ const char *sp_file_join(const char **parts, int n) {
      be a String nothing else holds -- a #to_path's fresh answer -- and the
      allocation can collect it. */
   size_t total = 0;
-  for (int i = 0; i < n; i++) { sp_file_path_nil(parts[i]); total += strlen(parts[i]); total++; }
-  char *tmp = (char *)malloc(total + 1);
+  for (int i = 0; i < n; i++) {
+    sp_file_path_nil(parts[i]);
+    size_t pl = strlen(parts[i]);
+    if (pl >= SIZE_MAX - total) sp_oom_die();
+    total += pl + 1;
+  }
+  if (total == SIZE_MAX) sp_oom_die();
+  char sb[512];
+  char *tmp = total < sizeof(sb) ? sb : (char *)malloc(total + 1);
   if (!tmp) sp_oom_die();
   size_t off = 0;
   for (int i = 0; i < n; i++) {
@@ -1355,11 +1433,10 @@ const char *sp_file_join(const char **parts, int n) {
     size_t l = strlen(p);
     memcpy(tmp + off, p, l); off += l;
   }
-  char *r = sp_str_alloc((sp_int)off);
+  char *r = sp_str_alloc(off);
   memcpy(r, tmp, off);
-  free(tmp);
+  if (tmp != sb) free(tmp);
   r[off] = 0;
-  sp_str_set_len(r, off);
   return r;
 }
 
@@ -2274,21 +2351,6 @@ sp_int sp_poly_cmp_int_arrays(sp_RbVal a, sp_RbVal b, sp_bool *comparable) {
   return (x->len > y->len) - (x->len < y->len);
 }
 
-sp_int sp_int_round_half(sp_int v, sp_int nd, int mode) {
-  if (nd >= 0) return v;
-  sp_int f = 1;
-  for (sp_int i = 0; i < -nd; i++) f *= 10;
-  sp_int q = v / f, rem = v % f;
-  sp_int arem = rem < 0 ? -rem : rem;
-  sp_int half = f / 2;
-  int up;
-  if (arem > half) up = 1;
-  else if (arem < half) up = 0;
-  else up = mode == 1 ? 1 : mode == 2 ? 0 : (q % 2 != 0);  /* :even ties to even */
-  if (up) q += (v < 0 ? -1 : 1);
-  return q * f;
-}
-
 sp_RbVal sp_poly_replace(sp_RbVal recv, sp_RbVal src);
 const char *sp_poly_class_name(sp_RbVal v);   /* lib/sp_poly_cold.c */
 
@@ -2815,37 +2877,54 @@ const char *sp_file_basename(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
   buf[n] = 0;
   return buf;
 }
+/* The extension of the n-byte name at base: where its last dot is, past the
+   dots it leads with (".a", "..", "...a" have none); n when it has none. */
+static size_t sp_file_ext_at(const char *base, size_t n) {
+  size_t i = 0, e = n;
+  while (i < n && base[i] == '.') i++;
+  for (; i < n; i++) if (base[i] == '.') e = i;
+  return e;
+}
 /* File.basename(path, suffix): ".*" strips the (non-leading) last extension,
    any other suffix strips a literal tail match (#2774). */
-const char *sp_file_basename2(const char *path, const char *suffix) {SP_GC_ROOT_STR(path);SP_GC_ROOT_STR(suffix); sp_file_path_nil(path);
-  /* a new String, read again after the copy below allocates */
-  const char *base = sp_file_basename(path); SP_GC_ROOT_STR(base);
-  size_t n = strlen(base);
-  if (suffix && strcmp(suffix, ".*") == 0) {
-    const char *dot = strrchr(base, '.');
-    if (dot && dot != base) n = (size_t)(dot - base);
+const char *sp_file_basename2(const char *path, const char *suffix) {
+  SP_GC_ROOT_STR(path); SP_GC_ROOT_STR(suffix); sp_file_path_nil(path);
+  size_t end = strlen(path);
+  while (end > 0 && path[end - 1] == '/') end--;
+  if (end == 0) {
+    if (path[0] == '/') { char *r = sp_str_alloc(1); r[0] = '/'; r[1] = 0; return r; }
+    return sp_str_alloc(0);
   }
+  size_t start = end;
+  while (start > 0 && path[start - 1] != '/') start--;
+  size_t n = end - start;
+  const char *base = path + start;
+  if (suffix && strcmp(suffix, ".*") == 0) n = sp_file_ext_at(base, n);
   else if (suffix && suffix[0]) {
     size_t sl = strlen(suffix);
-    if (n > sl && strcmp(base + n - sl, suffix) == 0) n -= sl;
+    if (n > sl && memcmp(base + n - sl, suffix, sl) == 0) n -= sl;
   }
-  if (n == strlen(base)) return base;
-  char *r = sp_str_alloc((sp_int)n);
-  memcpy(r, base, n); r[n] = 0;
+  char *r = sp_str_alloc(n);
+  memcpy(r, path + start, n);
+  r[n] = 0;
   return r;
 }
 
 const char *sp_file_extname(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
-  /* (the extension is copied out of the path after the copy allocates) */
-  const char *base = strrchr(path, '/');
-  base = base ? base + 1 : path;
-  const char *dot = strrchr(base, '.');
-  /* CRuby: leading-dot files (".bashrc") return "". Trailing-dot
-     paths ("foo.") keep the dot since Ruby 2.7. */
-  if (!dot || dot == base) return sp_str_empty;
-  size_t n = strlen(dot);
+  /* (the extension is copied out of the path after the copy allocates)
+     CRuby: leading-dot files (".bashrc") return "". Trailing-dot
+     paths ("foo.") keep the dot since Ruby 2.7. Trailing slashes are
+     not part of the name ("x.rb/" is ".rb"). */
+  size_t end = strlen(path);
+  while (end > 0 && path[end - 1] == '/') end--;
+  size_t start = end;
+  while (start > 0 && path[start - 1] != '/') start--;
+  size_t e = start + sp_file_ext_at(path + start, end - start);
+  if (e == end) return sp_str_empty;
+  size_t n = end - e;
   char *buf = sp_str_alloc(n);
-  memcpy(buf, dot, n + 1);
+  memcpy(buf, path + e, n);
+  buf[n] = 0;
   return buf;
 }
 
@@ -4227,7 +4306,7 @@ const char *sp_file_realpath(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
   if (!realpath(path ? path : "", buf))
     sp_raise_cls("Errno::ENOENT",
                  sp_sprintf("No such file or directory @ realpath_rec - %s", path ? path : ""));
-  return sp_sprintf("%s", buf);
+  return sp_str_dup_external(buf);
 }
 /* realdirpath resolves every component but the last, so it answers for a name
    that does not exist yet -- where realpath raises Errno::ENOENT. */
@@ -5142,7 +5221,7 @@ sp_StrArray *sp_Dir_entries_h(sp_Dir *d, sp_int children) {SP_GC_ROOT(d);
   struct dirent *e;
   while ((e = readdir(d->dp)) != NULL) {
     if (children && (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)) continue;
-    const char *name = sp_sprintf("%s", e->d_name);
+    const char *name = sp_str_dup_external(e->d_name);
     if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)name);
     sp_StrArray_push_e(a, sp_String_new_shared(name));
   }
@@ -5158,10 +5237,11 @@ SP_NORETURN SP_COLD void sp_dir_raise_closed(void) {
   sp_raise_cls("IOError", "closed directory");
 }
 const char *sp_Dir_read(sp_Dir *d) {
+  SP_GC_ROOT(d);
   SP_DIR_OPEN(d);
   struct dirent *e = readdir(d->dp);
   if (!e) return NULL;
-  const char *r = sp_sprintf("%s", e->d_name);
+  const char *r = sp_str_dup_external(e->d_name);
   if (sp_enc_default_ext_bin) sp_str_mark_binary((char *)r);
   return r;
 }
@@ -6852,6 +6932,16 @@ sp_int sp_process_kill1(sp_RbVal sig, sp_int pid) {SP_GC_ROOT_RBVAL(sig);
   if (SP_ATOMIC_LOAD(&sp_sig_pending_flag, __ATOMIC_ACQUIRE)) sp_sig_run_pending();
   return 1;
 }
+/* These searches can stop at their first hit, so CRuby gives their
+   Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
+sp_bool sp_enum_meth_sizeless(const sp_Enumerator *e) {
+  return e->meth && (strcmp(e->meth, "bsearch") == 0 ||
+                     strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
+                     strcmp(e->meth, "find_index") == 0 || strcmp(e->meth, "find") == 0 ||
+                     strcmp(e->meth, "detect") == 0 || strcmp(e->meth, "take_while") == 0 ||
+                     strcmp(e->meth, "drop_while") == 0 ||
+                     strncmp(e->meth, "gsub(", 5) == 0 || strncmp(e->meth, "gsub!(", 6) == 0);
+}
 sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (!e) return sp_box_nil();
   /* the chunk family (chunk, chunk_while, slice_when, slice_before,
@@ -6861,13 +6951,7 @@ sp_RbVal sp_Enumerator_size(sp_Enumerator *e) {SP_GC_ROOT(e);
   if (e->size_nil) return sp_box_nil();
   /* an argless cycle is endless unless there is nothing to repeat */
   if (e->endless) return (e->items && e->items->len > 0) ? sp_box_float(1.0 / 0.0) : sp_box_int(0);
-  /* These searches can stop at their first hit, so CRuby gives their
-     Enumerator no size; neither gsub's nor gsub!'s Enumerator has one. */
-  if (e->meth && (strcmp(e->meth, "bsearch") == 0 ||
-                  strcmp(e->meth, "index") == 0 || strcmp(e->meth, "rindex") == 0 ||
-                  strcmp(e->meth, "find_index") == 0 ||
-                  strncmp(e->meth, "gsub(", 5) == 0 || strncmp(e->meth, "gsub!(", 6) == 0))
-    return sp_box_nil();
+  if (sp_enum_meth_sizeless(e)) return sp_box_nil();
   /* over a String handle, the String's count now */
   if (SP_UNLIKELY(e->live)) return sp_enum_live_size(e);
   if (e->items) return sp_box_int(e->items->len);
@@ -7383,10 +7467,37 @@ const char *sp_int_codepoint_to_str_in(const char *recv, sp_int n) {
 /* sp_IntArray lives in sp_array.h (hot core inline) + lib/sp_array.c
    (cold ops). The Integer methods that happen to build an IntArray stay
    here; they call the inline sp_IntArray_new / _push from sp_array.h. */
-sp_IntArray*sp_int_digits(sp_int n,sp_int base){/* the receiver is checked before the radix, as CRuby does */if(n<0)sp_raise_cls("Math::DomainError","out of domain");if(base<0)sp_raise_cls("ArgumentError","negative radix");if(base<2)sp_raise_cls("ArgumentError",sp_sprintf("invalid radix %lld",(long long)base));sp_IntArray*a=sp_IntArray_new();if(n==0){sp_IntArray_push(a,0);return a;}while(n>0){sp_IntArray_push(a,n%base);n/=base;}return a;}
+sp_IntArray *sp_int_digits(sp_int n, sp_int base) {
+  /* the receiver is checked before the radix, as CRuby does */
+  if (n < 0) sp_raise_cls("Math::DomainError", "out of domain");
+  if (base < 0) sp_raise_cls("ArgumentError", "negative radix");
+  if (base < 2) sp_raise_cls("ArgumentError", sp_sprintf("invalid radix %lld", (long long)base));
+  sp_int tmp[64];
+  sp_int cnt = 0;
+  if (n == 0) {
+    tmp[cnt++] = 0;
+  } else {
+    uint64_t u = (uint64_t)n;
+    uint64_t ub = (uint64_t)base;
+    if ((ub & (ub - 1)) == 0) {
+      unsigned shift = (unsigned)(63 - SP_CLZ64(ub));
+      uint64_t mask = ub - 1;
+      while (u > 0) { tmp[cnt++] = (sp_int)(u & mask); u >>= shift; }
+    } else {
+      while (u > 0) { tmp[cnt++] = (sp_int)(u % ub); u /= ub; }
+    }
+  }
+  sp_IntArray *a = sp_IntArray_new_cap(cnt);
+  memcpy(a->data, tmp, sizeof(sp_int) * (size_t)cnt);
+  a->len = cnt;
+  return a;
+}
 /* Integer#bit_length: bits in the two's-complement representation excluding
    the sign bit (a negative n counts the bits of ~n). */
-sp_int sp_int_bit_length(sp_int n){unsigned long long x=(n<0)?(unsigned long long)(~n):(unsigned long long)n;sp_int b=0;if(x>=1ULL<<32){b+=32;x>>=32;}if(x>=1ULL<<16){b+=16;x>>=16;}if(x>=1ULL<<8){b+=8;x>>=8;}if(x>=1ULL<<4){b+=4;x>>=4;}if(x>=1ULL<<2){b+=2;x>>=2;}if(x>=1ULL<<1){b+=1;x>>=1;}return b+(sp_int)x;}
+sp_int sp_int_bit_length(sp_int n) {
+  uint64_t ux = n < 0 ? ~(uint64_t)n : (uint64_t)n;
+  return ux ? (sp_int)(64 - SP_CLZ64(ux)) : 0;
+}
 sp_int sp_int_bit_range(sp_int n, sp_int start, sp_int len) {
   sp_int shifted;
   const sp_int w = (sp_int)(sizeof(sp_int) * 8);
@@ -7401,9 +7512,34 @@ sp_int sp_int_bit_range(sp_int n, sp_int start, sp_int len) {
    as the empty string (CRuby interpolates nil as ""), every other value as its
    decimal. */
 const char*sp_int_interp(sp_oint n){return n.nil?sp_str_empty:sp_int_to_s(n.v);}
-const char*sp_int_to_s_base(sp_int n,sp_int base){if(base<2||base>36)sp_raise_cls("ArgumentError",sp_sprintf("invalid radix %lld",(long long)base));char*b=sp_str_alloc_raw(72);char tmp[72];int i=0;int neg=0;uint64_t u;if(n<0){neg=1;u=(uint64_t)(-(n+1))+1;}
-else{u=(uint64_t)n;}if(u==0){tmp[i++]='0';}
-else{while(u>0){sp_int d=u%base;tmp[i++]=d<10?'0'+d:'a'+d-10;u/=base;}}int j=0;if(neg)b[j++]='-';while(i>0)b[j++]=tmp[--i];b[j]=0;sp_str_set_len(b,(size_t)j);return b;}
+const char *sp_int_to_s_base(sp_int n, sp_int base) {
+  if (base < 2 || base > 36) sp_raise_cls("ArgumentError", sp_sprintf("invalid radix %lld", (long long)base));
+  if (base == 10) return sp_int_to_s(n);
+  static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  char tmp[72];
+  int i = 0, neg = 0;
+  uint64_t u;
+  if (n < 0) { neg = 1; u = (uint64_t)0 - (uint64_t)n; }
+  else { u = (uint64_t)n; }
+  if (u == 0) {
+    tmp[i++] = '0';
+  } else if ((base & (base - 1)) == 0) {
+    unsigned shift = (base == 16) ? 4u : (base == 2) ? 1u : (base == 8) ? 3u : (base == 4) ? 2u : 5u;
+    uint64_t mask = (uint64_t)(base - 1);
+    while (u > 0) { tmp[i++] = digits[u & mask]; u >>= shift; }
+  } else {
+    uint64_t ub = (uint64_t)base;
+    while (u > 0) { tmp[i++] = digits[u % ub]; u /= ub; }
+  }
+  size_t len = (size_t)(neg + i);
+  char *b = sp_str_alloc(len);
+  size_t j = 0;
+  if (neg) b[j++] = '-';
+  while (i > 0) b[j++] = tmp[--i];
+  b[j] = 0;
+  sp_str_mark_ascii7(b);
+  return b;
+}
 /* Inspect / to_s for an int? value. CRuby distinguishes the two on
    nil: `nil.to_s` is "" while `nil.inspect` is "nil". For a real
    integer they agree (Integer#to_s and #inspect are both the decimal
@@ -10007,8 +10143,17 @@ const char *sp_str_newline_apply(const char *s, int mode) {
   if (!mode || !s) return s;
   SP_GC_ROOT_STR(s);
   size_t n = sp_str_byte_len(s);
-  char *buf = (char *)malloc(n * 2 + 1);
-  if (!buf) { perror("malloc"); exit(1); }
+  int target = (mode == 1 || mode == 4) ? '\r' : '\n';
+  if (!memchr(s, target, n)) return s;
+  size_t alloc;
+  if (mode == 2) {
+    if (n > (SIZE_MAX - 1) / 2) sp_oom_die();
+    alloc = n * 2 + 1;
+  } else {
+    alloc = n + 1;
+  }
+  char *buf = (char *)malloc(alloc);
+  if (!buf) sp_oom_die();
   size_t o = 0;
   for (size_t i = 0; i < n; i++) {
     char ch = s[i];
@@ -10024,6 +10169,7 @@ const char *sp_str_newline_apply(const char *s, int mode) {
   }
   const char *r = sp_str_from_bytes(buf, o);
   free(buf);
+  if (sp_str_is_ascii7(s)) sp_str_mark_ascii7(r);
   if (sp_str_is_binary(s)) sp_str_as_binary(r);
   return r;
 }
@@ -10157,25 +10303,27 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
      as that encoding's characters, which are not UTF-8's. encode answers a
      new String even where nothing changes, tagged as a known destination
      names it. */
+  size_t bl = sp_str_byte_len(s);
+  int ascii = sp_str_is_ascii7(s) || sp_bytes_all_ascii(s, bl);
   if (!from || !to) {
     /* (an empty String has no bytes in any encoding) */
-    int empty = !sp_str_byte_len(s) && (!repl || sp_str_ascii_only(repl));
-    if (!empty && !(sp_str_ascii_only(s) && sp_enc_ascii_compat(sn) && sp_enc_ascii_compat(dn)))
+    int empty = !bl && (!repl || sp_str_ascii_only(repl));
+    if (!empty && !(ascii && sp_enc_ascii_compat(sn) && sp_enc_ascii_compat(dn)))
       sp_raise_cls("NotImplementedError",
                    sp_sprintf("String#encode from %s to %s: spinel has UTF-8, ASCII-8BIT and "
                               "US-ASCII only", sn, dn));
     const char *t = sp_str_dup(s);
+    if (ascii) sp_str_mark_ascii7(t);
     return to == 2 ? sp_str_as_binary(t) : to ? sp_str_as_text(t) : t;
   }
-  size_t bl = sp_str_byte_len(s);
-  sp_int nlen = 0, nb = from == 1 ? sp_str_scrub_bad(s, (sp_int)bl, 0, &nlen) : (sp_int)bl;
+  sp_int nlen = 0, nb = (from == 1 && !ascii) ? sp_str_scrub_bad(s, (sp_int)bl, 0, &nlen) : (sp_int)bl;
   if (from == to) {
     /* the bytes, tagged as the encoding they are named in (a binary
        "\xC3\xA9" encoded from UTF-8 to UTF-8 is U+00E9); invalid: :replace
        scrubs them. Its replacement has to suit that encoding, which CRuby
        looks at unless the String is already clean in it: when there is
        something to replace, or the String is tagged otherwise */
-    int dirty = from == 1 ? nb < (sp_int)bl : from == 3 && !sp_str_ascii_only(s);
+    int dirty = from == 1 ? nb < (sp_int)bl : from == 3 && !ascii;
     /* (a String spinel holds is never tagged US-ASCII, so CRuby looks at a
        US-ASCII one's replacement always) */
     if (inv_rep && repl && !sp_str_ascii_only(repl) && sp_enc_repl_kind(repl) != from &&
@@ -10192,18 +10340,23 @@ const char *sp_str_encode(const char *s, int npos, sp_RbVal dst, sp_RbVal src,
                    "holds ASCII only");
     if (!inv_rep || !dirty) {
       const char *t = sp_str_dup(s);
+      if (ascii) sp_str_mark_ascii7(t);
       return to == 2 ? sp_str_as_binary(t) : sp_str_as_text(t);
     }
     if (from == 1) return sp_str_as_text(sp_str_scrub_utf8(s, repl));
     /* US-ASCII scrubs each byte >= 0x80, in the walk below */
+  }
+  if (ascii) {
+    const char *t = sp_str_dup(s);
+    sp_str_mark_ascii7(t);
+    return to == 2 ? sp_str_as_binary(t) : sp_str_as_text(t);
   }
   const char *r = repl ? repl : to == 1 ? "\xEF\xBF\xBD" : "?";
   size_t rl = repl ? sp_str_byte_len(repl) : strlen(r);
   /* a replacement goes in as the destination holds it, which only ASCII
      does across encodings; CRuby converts it as it opens the converter,
      which ASCII text between these encodings never needs */
-  if (from != to && repl && !sp_str_ascii_only(repl) && sp_enc_repl_kind(repl) != to &&
-      !sp_str_ascii_only(s))
+  if (from != to && repl && !sp_str_ascii_only(repl) && sp_enc_repl_kind(repl) != to)
     sp_raise_cls("Encoding::ConverterNotFoundError",
                  sp_sprintf("code converter not found (%s to %s)", sn, dn));
   size_t cap = bl + 1, o = 0;

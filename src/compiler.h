@@ -566,6 +566,18 @@ typedef struct {
   int pf_clone;
   int pf_source;
   int pf_by_name;
+  /* a type clone (make_type_clones): 1 + the method it copies, the copy
+     the calls passing one settled argument type bind instead (Compiler
+     ts_site); 0 for none */
+  int ts_source;
+  /* a method every call of which binds one of its type clones, and no
+     send or method reference may name (make_type_clones): its body no
+     longer runs, so its calls bind no parameter and its `= nil` default
+     seeds nothing */
+  int ts_all_cloned;
+  /* a type clone's key: the settled type its calls pass the parameter it
+     was copied for (make_type_clones reuses the copy for later calls) */
+  int ts_key;
   /* the copy of a method an alias is (register_alias_methods: an
      ancestor's, or an initialize, the class's own too): a method of its
      class, not an inherited copy, and the name of the method it is the
@@ -1019,6 +1031,7 @@ typedef struct {
                           with no later def (register_removes): the table answers the chain
                           past the class for them */
   int nremoves, cremoves;
+  unsigned char has_cm_undef_remove; /* class side has any `undef_method` / `undef` / `remove_method` */
   /* Method visibility: parallel name/kind arrays (SP_VIS_*). Covers both
      def-defined methods and attr readers/writers (writers stored as "x=").
      A name absent here is public; an explicit entry records private/protected
@@ -1198,6 +1211,8 @@ typedef struct {
   int no_instance;     /* such a class whose instance side no reached code
                           opens: its singleton methods may run, but nothing
                           builds one, and its instance methods stay unreached */
+  int no_class_value;  /* a gated class or module that never escapes as a
+                          runtime value (compute_reachable held_v) */
   int inst_below;      /* some proper descendant of this class is instantiated
                           (compute_instantiated): the class has no objects of
                           its own, but the methods that descendant inherits
@@ -1472,6 +1487,10 @@ typedef struct {
      1 no, 2 yes; rebuilt when the node table grew */
   unsigned char *send_param_memo; int send_param_memo_n, send_param_memo_nodes;
   int *nscope;      /* [node_cap] node id -> owning scope index */
+  /* [ts_site_cap] call node id -> 1 + the type clone it binds
+     (make_type_clones, read by call_target), 0 for none */
+  int *ts_site;
+  int ts_site_cap;
   int *node_cbody;  /* [node_cap] node id -> enclosing class/module-body class id, or -1 */
   int *node_class;  /* [node_cap] node id -> unified ClassRef (>=0 program ClassId, <=-2 builtin CORE_*, -1 none) */
   uint32_t *node_class_epoch; /* [node_cap] 0 unset, UINT32_MAX explicit stamp, == node_class_gen cached */
@@ -2556,7 +2575,6 @@ void lv_set_wname(LocalVar *lv, const char *wname);
 const char *scope_local_wname(Compiler *c, int scope_idx, const LocalVar *lv);
 void local_names_check(Compiler *c);   /* --plan-check: slot-named nodes carry their written name */
 void scope_locals_appended(Scope *s);  /* scope_local's index, after an append */
-void scope_locals_removed(Scope *s);   /* ... after a local is taken out of `locals` */
 
 /* Symbol intern table. comp_sym_intern returns the symbol's id. */
 int comp_sym_intern(Compiler *c, const char *name);
@@ -3256,14 +3274,13 @@ int        comp_chain_core_answers(Compiler *c, int cid, const char *name);   /*
 int        comp_enum_behind(Compiler *c, int cid);    /* Enumerable's methods behind the class: Enumerable, or an Array, Struct or native ancestor */
 int        core_method_vis(const char *cls, const char *m, int inherit, const char **owner);   /* builtin_names.c */
 void       core_own_methods_each(const char *cls, size_t cl, void (*f)(void *, const char *, int), void *ud);   /* builtin_names.c */
+void       core_own_methods_each_undef(const char *cls, size_t cl, void (*f)(void *, const char *, int), void *ud);   /* builtin_names.c */
 const char *core_class_ancestors(const char *cls);   /* builtin_names.c */
 const char *core_ancestor_step(const char *p, size_t *len);   /* builtin_names.c */
 int        core_ancestry_contains(const char *ancestors, const char *name);   /* builtin_names.c */
 int        core_vis_of_bit(int bit);   /* builtin_names.c: SP_VIS_* of a core_method_vis bit */
 int        core_bit_of_vis(int vis);   /* ...and the bit of an SP_VIS_* */
 int        core_method_undefined(const char *cls, const char *m);   /* builtin_names.c: does core class cls undefine an ancestor's m itself (Complex#round)? */
-int        builtin_ancestor_def_ran(Compiler *c, int id, int k, const char *qm);   /* codegen_call_class.c */
-int        builtin_ancestor_accessor(Compiler *c, int k, const char *qm);   /* codegen_call_class.c */
 int        comp_is_writer(ClassInfo *ci, const char *name);
 int        comp_any_class_accessor(Compiler *c, const char *name);   /* any class declares a reader or writer of the name */
 int        name_is_plain_setter(const char *name);

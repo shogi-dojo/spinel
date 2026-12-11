@@ -2955,7 +2955,8 @@ int an_object_methods_all_arg(Compiler *c, int cid, int argc, const int *argv) {
    value. */
 const char *an_value_methods_class(Compiler *c, int recv, TyKind rt, const char *name, int argc,
                                    const int *argv) {
-  if (!name || (!sp_streq(name, "methods") && !sp_streq(name, "public_methods"))) return NULL;
+  if (!name || (!sp_streq(name, "methods") && !sp_streq(name, "public_methods") && !sp_streq(name, "private_methods")))
+    return NULL;
   if (recv < 0 || nt_kind(c->nt, recv) == NK_SelfNode) return NULL;
   if (an_object_methods_all_arg(c, -1, argc, argv) != 1) return NULL;
   const char *cn = rt == TY_NIL ? "NilClass" : rt == TY_BOOL ? "TrueClass"
@@ -3130,12 +3131,68 @@ int ostruct_keeps_method(const char *n) {
    a class it leaves out answers no call and its returns must not widen one
    (a Float `length` in a class nothing builds boxed every `poly.length` in
    the program). A module is outside the census: nothing constructs one,
-   and its methods answer through the classes that include it, so it keeps
-   its place in the union as before. */
-static int an_poly_class_live(Compiler *c, int k) {
+   so it can answer an instance call only when mixed into (included or
+   prepended by, directly or transitively) some live class or core module,
+   matching codegen's an_class_can_be_reached / user_defines_or_reads. */
+static int an_poly_class_live_base(Compiler *c, int k) {
   return c->classes[k].ctor_reachable ||
          (c->classes[k].core_slot >= 0 && builtin_class_id(c->classes[k].name) != 0) ||
-         class_is_prim_reopen(c, k) || comp_class_is_module(c, &c->classes[k]);
+         class_is_prim_reopen(c, k);
+}
+static int an_poly_mod_live(Compiler *c, int k) {
+  static const Compiler *pml_c;
+  static int pml_n = -1, pml_ntli = -1;
+  static unsigned pml_igen, pml_sgen, pml_mgen, pml_six;
+  static unsigned char *pml_live;
+  if (k < 0 || k >= c->nclasses) return 0;
+  unsigned igen = comp_instantiated_gen, sgen = comp_class_shape_gen();
+  unsigned mgen = c->mixin_gen, six = comp_scope_index_gen();
+  if (pml_c != c || pml_n != c->nclasses || pml_ntli != c->ntoplevel_includes ||
+      pml_igen != igen || pml_sgen != sgen || pml_mgen != mgen || pml_six != six) {
+    int nc = c->nclasses ? c->nclasses : 1;
+    free(pml_live);
+    pml_live = sp_xcalloc((size_t)nc, 1);
+    int *work = sp_xmalloc(sizeof(int) * (size_t)nc);
+    int top = 0;
+    for (int i = 0; i < c->ntoplevel_includes; i++) {
+      int m = c->toplevel_includes[i];
+      if (m >= 0 && m < c->nclasses && !pml_live[m]) { pml_live[m] = 1; work[top++] = m; }
+    }
+    for (int j = 0; j < c->nclasses; j++) {
+      if (!an_poly_class_live_base(c, j)) continue;
+      for (int p = j, h = 0; p >= 0 && p < c->nclasses && h <= c->nclasses; p = c->classes[p].parent, h++) {
+        const ClassInfo *pi = &c->classes[p];
+        for (int i = 0; i < pi->nincluded_mods; i++) {
+          int m = pi->included_mods[i];
+          if (m >= 0 && m < c->nclasses && !pml_live[m]) { pml_live[m] = 1; work[top++] = m; }
+        }
+        for (int i = 0; i < pi->nprepended_mods; i++) {
+          int m = pi->prepended_mods[i];
+          if (m >= 0 && m < c->nclasses && !pml_live[m]) { pml_live[m] = 1; work[top++] = m; }
+        }
+      }
+    }
+    while (top > 0) {
+      int cur = work[--top];
+      const ClassInfo *mi = &c->classes[cur];
+      for (int i = 0; i < mi->nincluded_mods; i++) {
+        int m = mi->included_mods[i];
+        if (m >= 0 && m < c->nclasses && !pml_live[m]) { pml_live[m] = 1; work[top++] = m; }
+      }
+      for (int i = 0; i < mi->nprepended_mods; i++) {
+        int m = mi->prepended_mods[i];
+        if (m >= 0 && m < c->nclasses && !pml_live[m]) { pml_live[m] = 1; work[top++] = m; }
+      }
+    }
+    free(work);
+    pml_c = c; pml_n = c->nclasses; pml_ntli = c->ntoplevel_includes;
+    pml_igen = igen; pml_sgen = sgen; pml_mgen = mgen; pml_six = six;
+  }
+  return pml_live[k];
+}
+static int an_poly_class_live(Compiler *c, int k) {
+  return an_poly_class_live_base(c, k) ||
+         (comp_class_is_module(c, &c->classes[k]) && an_poly_mod_live(c, k));
 }
 /* See analyze_internal.h. */
 int an_class_live(Compiler *c, int k) {
@@ -3458,12 +3515,26 @@ TyKind an_subclass_dispatch_ret(Compiler *c, int id, const char *name) {
 /* Class-value arms share the result slot with the instance and builtin
    arms, even when no instance method owns the name. Only this call's
    targets can widen it; unrelated class methods must not change the slot. */
+void an_record_poly_builtin_ty(Compiler *c, int id, TyKind t) {
+  if (!an_pure_reads && c->poly_builtin_ty && id < c->node_cap)
+    comp_set_poly_builtin_ty(c, id, t);
+}
+
+static TyKind an_class_concrete_ret(Compiler *c, int id, TyKind orig, TyKind widened) {
+  if (widened != orig) an_record_poly_builtin_ty(c, id, orig);
+  return widened;
+}
+
 TyKind an_class_concrete(Compiler *c, int id, const char *name, TyKind t) {
   if (an_builtin_only || t == TY_POLY || t == TY_UNKNOWN || t == TY_VOID ||
       !cplan_boxed_cmethod(c, id, name)) return t;
+  { int ac = 0;
+    call_args(c->nt, id, &ac);
+    if (!call_is_setter_assign(c->nt, id) && cplan_boxed_sg_reaches(c, id, name, ac))
+      return an_class_concrete_ret(c, id, t, TY_POLY); }
   int targets[CPT_MAX];
   int n = cplan_targets(c, id, targets, CPT_MAX);
-  if (n == CPT_UNKNOWN) return TY_POLY;
+  if (n == CPT_UNKNOWN) return an_class_concrete_ret(c, id, t, TY_POLY);
   TyKind j = t;
   for (int i = 0; i < n; i++) {
     Scope *s = &c->scopes[targets[i]];
@@ -3486,7 +3557,7 @@ TyKind an_class_concrete(Compiler *c, int id, const char *name, TyKind t) {
        moves in as its handles,
        sp_StrArray_to_poly_handles) */
     if (ty_is_array(r) && ty_is_array(j)) { j = TY_POLY_ARRAY; continue; }
-    return TY_POLY;
+    return an_class_concrete_ret(c, id, t, TY_POLY);
   }
   /* the plan lists the call's target, but the dispatch arms every class
      method of the name the receiver may hold (poly_cls_value_cands): one the
@@ -3503,9 +3574,9 @@ TyKind an_class_concrete(Compiler *c, int id, const char *name, TyKind t) {
     if (r == j || ty_is_unknown_or_void(r)) continue;
     if (r == TY_NIL && an_ty_holds_nil(j)) continue;
     if (ty_is_array(r) && ty_is_array(j)) { j = TY_POLY_ARRAY; continue; }
-    return TY_POLY;
+    return an_class_concrete_ret(c, id, t, TY_POLY);
   }
-  return j;
+  return an_class_concrete_ret(c, id, t, j);
 }
 
 static TyKind infer_call_inner(Compiler *c, int id);
@@ -4933,6 +5004,11 @@ static int infer_poly_user_dispatch(Compiler *c, int id, const NodeTable *nt,
       if (cmi >= 0 && cmi < c->nscopes && c->scopes[cmi].ret != TY_UNKNOWN)
         r = ty_unify(r, (TyKind)c->scopes[cmi].ret);
     }
+    /* A `class << self` accessor of a reachable class also answers through
+       the SP_TAG_CLASS pre-arm into the same result slot, boxed. */
+    if (r != TY_POLY && !call_is_setter_assign(nt, id) &&
+        cplan_boxed_sg_reaches(c, id, name, argc))
+      r = TY_POLY;
   }
   /* A call alias (`call`, `()`, `yield`, `[]`) has a pre-arm for a Proc
      or a Method ahead of the user arms (PB_CALLABLE), into the same
@@ -5377,6 +5453,12 @@ static int infer_poly_user_dispatch(Compiler *c, int id, const NodeTable *nt,
   if (sp_streq(name, "synchronize")) {
     int blk_id = nt_ref(nt, id, "block");
     if (blk_id >= 0) {
+      if (nt_kind(nt, blk_id) != NK_BlockNode ||
+          nt_subtree_has_kind(nt, blk_id, NK_NextNode) ||
+          nt_subtree_has_kind(nt, blk_id, NK_BreakNode)) {
+        *out = TY_POLY;
+        return 1;
+      }
       int bdy = nt_ref(nt, blk_id, "body");
       int bbn = 0; const int *bbb = bdy >= 0 ? nt_arr(nt, bdy, "body", &bbn) : NULL;
       if (bbn > 0) { *out = infer_type(c, bbb[bbn - 1]); return 1; }
@@ -5739,7 +5821,7 @@ static int infer_poly_operand_call(Compiler *c, int id, const NodeTable *nt, con
          this, `fetch` fell through to the non-hash `fetch(k, default)` rule or
          to nil, and its value-position result was dropped). */
       if (sp_streq(name, "fetch") && (argc == 1 || argc == 2)) { *out = an_poly_concrete(c, id, name, TY_POLY); return 1; }
-      if (sp_streq(name, "timeout=") && argc == 1) {
+      if ((sp_streq(name, "timeout=") || sp_streq(name, "winsize=")) && argc == 1) {
         *out = call_is_setter_assign(nt, id) ? infer_type(c, argv[0]) : TY_POLY;
         return 1;
       }
@@ -6547,6 +6629,11 @@ static int infer_handle_call(Compiler *c, int id, const NodeTable *nt, const cha
   }
   if (recv >= 0 && rt == TY_IO) {
     if (sp_streq(name, "timeout=") && argc == 1) {
+      *out = call_is_setter_assign(nt, id) ? infer_type(c, argv[0]) : TY_IO;
+      return 1;
+    }
+    /* io/console's winsize= answers the IO; the assignment yields its operand */
+    if (sp_streq(name, "winsize=") && argc == 1 && an_bop_find(c, id, rt, name, argc, 0)) {
       *out = call_is_setter_assign(nt, id) ? infer_type(c, argv[0]) : TY_IO;
       return 1;
     }
@@ -7516,6 +7603,9 @@ static ANameHash g_sga_names, g_sga_aliases;
    loaded), so the sets and the answers go with any of them. */
 static ANameHash g_sga_asked;
 static signed char *g_sga_ans; static int g_sga_ans_cap;
+/* ... and codegen's any-count ask (cls_value_sg_accessor_any), which the analysis makes per boxed call too */
+static ANameHash g_sga_any_asked;
+static signed char *g_sga_any_ans; static int g_sga_any_ans_cap;
 static const Compiler *g_sga_c; static const NodeTable *g_sga_nt;   /* the asked names are its strings */
 static unsigned g_sga_gen, g_sga_shape;
 static long g_sga_n = -1; static int g_sga_socket = -1;
@@ -7530,6 +7620,7 @@ static void sga_index(Compiler *c) {
   anh_free(&g_sga_names); memset(&g_sga_names, 0, sizeof g_sga_names);
   anh_free(&g_sga_aliases); memset(&g_sga_aliases, 0, sizeof g_sga_aliases);
   anh_free(&g_sga_asked); memset(&g_sga_asked, 0, sizeof g_sga_asked);
+  anh_free(&g_sga_any_asked); memset(&g_sga_any_asked, 0, sizeof g_sga_any_asked);
   for (int k = 0; k < c->nclasses; k++) {
     ClassInfo *ci = &c->classes[k];
     for (int j = 0; j < ci->nsg_readers; j++) if (!anh_has(&g_sga_names, ci->sg_readers[j])) anh_add(&g_sga_names, ci->sg_readers[j]);
@@ -7538,6 +7629,29 @@ static void sga_index(Compiler *c) {
   }
   g_sga_c = c; g_sga_nt = c->nt; g_sga_gen = comp_table_gen; g_sga_n = n;
   g_sga_shape = comp_class_shape_gen(); g_sga_socket = sock;
+}
+/* May some class have a `class << self` accessor `name` (`x`, or `x=`)?
+   0 when no class holds the name, nor an alias that may stand for one. */
+int cls_sg_accessor_name_held(Compiler *c, const char *name) {
+  char base[256];
+  int setter = setter_base_name(name, base, sizeof base);
+  sga_index(c);
+  return anh_has(&g_sga_names, setter ? base : name) || anh_has(&g_sga_aliases, name);
+}
+/* The kept answer of cls_value_sg_accessor_any for `name`, or -1: valid while the index holds, which
+   cls_sg_accessor_name_held, asked first, checks. */
+int cls_sg_accessor_any_kept(const char *name) {
+  int e = anh_find(&g_sga_any_asked, name);
+  return e >= 0 ? g_sga_any_ans[e] : -1;
+}
+void cls_sg_accessor_any_keep(const char *name, int ans) {
+  anh_add(&g_sga_any_asked, name);
+  int e = anh_find(&g_sga_any_asked, name);
+  if (e >= g_sga_any_ans_cap) {
+    g_sga_any_ans_cap = e + 256;
+    g_sga_any_ans = sp_xrealloc(g_sga_any_ans, (size_t)g_sga_any_ans_cap);
+  }
+  g_sga_any_ans[e] = (signed char)ans;
 }
 /* Does some class have a `class << self` accessor `name` (`x`, or `x=` with
    one argument)? */
@@ -8125,11 +8239,17 @@ static int infer_class_module_call(Compiler *c, int id, const NodeTable *nt, con
     int oc = allocate_on_own_class(c, id);
     if (oc >= 0 && !class_is_exc_subclass(c, oc)) { *out = ty_object(oc); return 1; }
   }
+  /* (a bare allocate in a reopened builtin's class method: the class value's,
+     boxed, as below) */
+  if ((recv < 0 || nt_kind(nt, recv) == NK_SelfNode) && cplan_class_value_allocate(c, id)) { *out = TY_POLY; return 1; }
   /* Class#allocate -> a bare instance of that class (no initialize run). */
   if (recv >= 0 && sp_streq(name, "allocate") && argc == 0) {
     NodeKind rk = nt_kind(nt, recv);
     if (nt_is_const_ref_kind(rk)) {
       int ci = const_node_class_index(c, recv);
+      /* (a reopened builtin's constant is the builtin: Hash.allocate in a
+         program that reopens Hash is the builtin's empty Hash) */
+      if (ci >= 0 && is_builtin_reopen(c->classes[ci].name)) ci = -1;
       /* a class method `allocate` of the program's own (on the class or
          module, its singleton class, or a module it extends) is the call's
          target: the user dispatch types it */
@@ -10952,7 +11072,7 @@ static int infer_enum_desugar_call(const NodeTable *nt, int id, const char *name
    instance. */
 int an_poly_object_methods_listable(Compiler *c, int id, const char *name, int argc, const int *argv) {
   if (!name || (!sp_streq(name, "methods") && !sp_streq(name, "public_methods") &&
-                !sp_streq(name, "singleton_methods"))) return 0;
+                !sp_streq(name, "private_methods") && !sp_streq(name, "singleton_methods"))) return 0;
   if (nt_ref(c->nt, id, "block") >= 0 || an_object_methods_all_arg(c, -1, argc, argv) < 0 ||
       cplan_core_method(c, id, CORE_OBJECT, name) >= 0) return 0;
   int nk = 0;
@@ -10987,7 +11107,7 @@ const char *an_value_methods_class_at(Compiler *c, int id, int recv, TyKind rt, 
 static int infer_methods_listed(Compiler *c, int id, int recv, TyKind rt, const char *name, int argc,
                                 const int *argv) {
   if (recv >= 0 && ty_is_object(rt) &&
-      (sp_streq(name, "methods") || sp_streq(name, "public_methods") ||
+      (sp_streq(name, "methods") || sp_streq(name, "public_methods") || sp_streq(name, "private_methods") ||
        sp_streq(name, "singleton_methods")) &&
       an_object_methods_all_arg(c, ty_object_class(rt), argc, argv) >= 0 &&
       an_object_methods_listable(c, id, ty_object_class(rt), name))
@@ -11606,7 +11726,7 @@ static TyKind infer_call_inner(Compiler *c, int id) {
   }
   /* respond_to? on a boxed receiver is the compile-time fold
      (emit_call_body) unless a class that can be the value overrides it
-     (respond_to_user_defined: an instantiated class with respond_to? in its
+     (cplan_respond_to_user_defined: an instantiated class with respond_to? in its
      chain), when the dispatch has that override's arm and its answer is the
      call's. Without such a class the fold answers, a Boolean; typed by the
      union with a class's override that is never made, the call read the
@@ -15166,9 +15286,9 @@ static int an_rat_slot_rewritten(Compiler *c, int local, const char *name, int k
   AnRatRewriteCache *rc = c->an_rat_rw;
   const NodeTable *nt = c->nt;
   int cur_ie = holder_ie_class_id();
-  /* NtStamp with renames: codegen's nt_new_local_read and CallNode name swaps
-     leave variable-write nodes unchanged, avoiding per-call rebuilds. Key also
-     on active instance_eval/exec class context so ivar write keys stay valid. */
+  /* NtStamp with renames: CallNode name swaps leave variable-write nodes
+     unchanged, avoiding per-call rebuilds. Key also on active
+     instance_eval/exec class context so ivar write keys stay valid. */
   if (!rc->ready || rc->nscopes != c->nscopes || rc->ie_class_id != cur_ie ||
       rc->ie_cls_ver != c->ie_map.cls_ver || !nt_stamp_holds(nt, rc->stamp, 1)) {
     rc->stamp = nt_stamp(nt); rc->ready = 1; rc->nscopes = c->nscopes;
@@ -15665,6 +15785,8 @@ void analyze_infer_caches_free(const Compiler *c) {
     anh_free(&g_sga_aliases); memset(&g_sga_aliases, 0, sizeof g_sga_aliases);
     anh_free(&g_sga_asked); memset(&g_sga_asked, 0, sizeof g_sga_asked);
     free(g_sga_ans); g_sga_ans = NULL; g_sga_ans_cap = 0;
+    anh_free(&g_sga_any_asked); memset(&g_sga_any_asked, 0, sizeof g_sga_any_asked);
+    free(g_sga_any_ans); g_sga_any_ans = NULL; g_sga_any_ans_cap = 0;
     g_sga_c = NULL; g_sga_nt = NULL; g_sga_gen = g_sga_shape = 0; g_sga_n = -1; g_sga_socket = -1;
   }
   if (g_yu_nt == c->nt) {

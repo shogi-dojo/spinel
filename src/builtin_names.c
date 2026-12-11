@@ -2745,6 +2745,7 @@ int method_list_vis_mask(const char *n) {
     { "public_methods",             1 << SP_VIS_PUBLIC },
     { "protected_instance_methods", 1 << SP_VIS_PROTECTED },
     { "private_instance_methods",   1 << SP_VIS_PRIVATE },
+    { "private_methods",            1 << SP_VIS_PRIVATE },
   };
   BnTraits t = bn_traits(n);
   if (!BN_TEST(t, BN_METHOD_PRESENCE_LISTS) && !BN_TEST(t, BN_METHOD_PRESENCE_CHAIN_LISTS)) return 0;
@@ -5266,6 +5267,13 @@ void core_own_methods_each(const char *cls, size_t cl, void (*f)(void *, const c
       f(ud, core_cls_methods[i].m, core_cls_methods[i].vis);
 }
 
+/* ...and its undefs too, each with vis 0 (an undef ends the lookup of the name there) */
+void core_own_methods_each_undef(const char *cls, size_t cl, void (*f)(void *, const char *, int), void *ud) {
+  for (int i = 0; core_cls_methods[i].cls; i++)
+    if (strlen(core_cls_methods[i].cls) == cl && !strncmp(core_cls_methods[i].cls, cls, cl))
+      f(ud, core_cls_methods[i].m, core_cls_methods[i].vis == CORE_VIS_UNDEF ? 0 : core_cls_methods[i].vis);
+}
+
 /* Is `m` an instance method, of any visibility, of some core class or
    module in CRuby? */
 int core_method_name_any(const char *m) {
@@ -5313,4 +5321,18 @@ int core_bit_of_vis(int vis) {
 
 int core_method_undefined(const char *cls, const char *m) {
   return cls && m && core_own_vis(cls, strlen(cls), m, NULL) == CORE_VIS_UNDEF;
+}
+
+int is_object_space_name(const char *n) {
+  return n && sp_streq(n, "ObjectSpace");
+}
+
+int is_pure_numeric_const(const char *mod, const char *name) {
+  if (!mod || !name) return 0;
+  if (sp_streq(mod, "Float"))
+    return sp_streq(name, "INFINITY") || sp_streq(name, "NAN") || sp_streq(name, "MAX") ||
+           sp_streq(name, "MIN") || sp_streq(name, "EPSILON");
+  if (sp_streq(mod, "Math"))
+    return sp_streq(name, "PI") || sp_streq(name, "E");
+  return 0;
 }

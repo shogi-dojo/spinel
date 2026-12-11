@@ -1063,6 +1063,33 @@ int cplan_hook_op_arity(const char *name);
    construction no entry was made for binds. */
 typedef enum { CTOR_NEW, CTOR_ALLOC, CTOR_BASIC, CTOR_REFUSE } CtorRun;
 CtorRun cplan_ctor_run(Compiler *c, int id, int ci, int initm);
+/* Settled Layer 1 constructor plan for building an instance of program class
+   `ci` at call site `id`. Consolidates the precedence between reopened
+   builtins, Struct/Data records, user exception subclasses, user `def self.new`,
+   native subclasses, modules (NoMethodError), and ordinary user classes. */
+typedef enum {
+  CK_NONE = 0,       /* invalid class id */
+  CK_REOPEN_BUILTIN, /* reopened builtin with no user self.new -> builtin ctor */
+  CK_RECORD,         /* Struct / Data class with no user self.new */
+  CK_EXC,            /* user exception subclass with no user self.new */
+  CK_USER_NEW,       /* user-defined def self.new (user_new >= 0) */
+  CK_NATIVE_SUB,     /* subclass of a native class with no site initialize */
+  CK_MODULE,         /* module: raises NoMethodError */
+  CK_OBJECT          /* ordinary user class (sp_<cn>_new or alloc+init) */
+} CtorKind;
+typedef struct {
+  CtorKind kind;
+  CtorRun run;          /* CTOR_NEW / CTOR_ALLOC / CTOR_BASIC / CTOR_REFUSE */
+  int user_new;         /* user `def self.new` scope id, or -1 */
+  int initm;            /* site `id` `initialize` scope id, or -1 */
+  int table_initm;      /* class table `initialize` scope id, or -1 */
+  unsigned is_value:1;  /* by-value user class */
+  unsigned is_native:1; /* native (C-backed) class */
+  unsigned is_struct:1; /* Struct / Data record class */
+  unsigned is_exc:1;    /* user exception subclass */
+  unsigned is_module:1; /* module (not instantiable via Class#new) */
+} CtorPlan;
+CtorPlan cplan_ctor(Compiler *c, int id, int ci, int allow_reopen_builtin);
 /* The ar = -1 (`*r, **k`) version entry for class ci's initialize, if one was
    built (used by boxed Data#with dispatch); -1 if none. */
 int cplan_init_poly_entry(Compiler *c, int ci);
@@ -1321,6 +1348,8 @@ int cplan_cls_value_arms(Compiler *c, int id, const char *name, int argc, int **
 int cplan_class_value_possible(Compiler *c, int k);
 /* Does class k answer call `call`'s `name` by a `class << self` accessor, not a class method? */
 int cplan_cls_own_sg_answers(Compiler *c, int call, int k, const char *name, int argc);
+/* Is class method mi of class p a per-subclass copy of an ancestor's method? */
+int cplan_cmethod_is_inherited_copy(Compiler *c, int mi, int p);
 /* Is call id a class body's call on self (receiverless or `self.`) that
    the plan binds to one method of the body's class (UC_CMETH, CP_DIRECT)?
    That binding is the one method the call runs, so reachability follows it
@@ -1328,6 +1357,13 @@ int cplan_cls_own_sg_answers(Compiler *c, int call, int k, const char *name, int
    there (a module method a singleton def shadows) is no target of it. */
 int cplan_cbody_direct(Compiler *c, int id);
 int cplan_boxed_cmethod(Compiler *c, int id, const char *name);
+/* Does call id on a boxed receiver reach a `class << self` accessor of `name`
+   at argument count `argc` (with plain positional arguments) ahead of any
+   class method of `name`? */
+int cplan_boxed_sg_reaches(Compiler *c, int id, const char *name, int argc);
+/* The same regardless of argument count (any non-splat call, including wrong
+   arity so the dispatch raises ArgumentError instead of NoMethodError). */
+int cplan_boxed_sg_reaches_any(Compiler *c, int id, const char *name);
 /* Can call id's boxed receiver hold a Class value whose class method of the
    call's name the dispatch arms? The builtin shortcuts for a boxed receiver
    then stand aside for the dispatch, whose arm for any other value takes
@@ -2523,6 +2559,13 @@ void cplan_accessor_met(Compiler *c, int id, int cls, const char *name, CplanAcc
    accessor no def follows has no method: its calls take the slot). */
 enum { CP_SG_NONE, CP_SG_SLOT, CP_SG_METHOD, CP_SG_UNTOLD };
 int cplan_sg_accessor(Compiler *c, int id, int ci, const char *name, char *slot, size_t cap);
+/* Is singleton method `name` on class ci absent at call site id because of a
+   class-side `remove_method` (1) or `undef_method` (2), or present/unknown (0)? */
+int cplan_sg_cm_absent_at(Compiler *c, int id, int ci, const char *name, int own);
+/* Does class ci's singleton accessor `name` NOT answer at call site id
+   (removed/undeffed with no accessor behind it, or removed so lookup falls
+   through to an inherited non-accessor method)? */
+int cplan_sg_accessor_gone_at(Compiler *c, int id, int ci, const char *name);
 /* For call node id of `name` on class ci, where a later def replaces ci's
    class-side accessor of the name (elab_attr_replaced): CP_SG_SLOT where
    the call binds to the accessor's own version, CP_SG_METHOD where it binds
@@ -2993,5 +3036,32 @@ void cplan_call_vis(Compiler *c, int id, int flags, CplanVisRefusal *out);
    not a class, module or `class << x` body (a block between them counts
    as the def's or the body's)? */
 int call_in_def_body(const NodeTable *nt, int id);
+
+/* Static `respond_to?` resolution plan (call_plan.c):
+   `ans` is 0 or 1 when folded statically, or -1 when runtime dispatch is
+   needed. When `ans < 0`, `by_cls >= 0` selects per-subclass dispatch under
+   class id `by_cls` and `exc` selects per-exception-class dispatch. When
+   `ans >= 0` or `by_cls >= 0`, `nil_obj` marks a nullable heap/String slot
+   whose nil value answers nil's own surface. */
+typedef struct {
+  int ans;
+  int nil_obj;
+  int by_cls;
+  int exc;
+} CplanRespondTo;
+
+int cplan_respond_to_user_defined(Compiler *c, int id, int recv);
+int cplan_respond_to_runtime_reaches(Compiler *c, int id, TyKind rt);
+int cplan_respond_to_guard_class(Compiler *c, TyKind rt, int cls);
+int cplan_respond_to_guard_reaches(Compiler *c, TyKind rt, const char *name);
+int cplan_respond_to_exact_class(Compiler *c, int cid, const char *qm, int include_all, int foldable, int id);
+int cplan_respond_to_bool_sides(Compiler *c, int id, const char *qm, int include_all, int foldable, int *ta, int *fa);
+int cplan_builtin_class_lacks_cmethod(Compiler *c, int k, const char *qm);
+int cplan_builtin_ancestor_def_ran(Compiler *c, int id, int k, const char *qm);
+int cplan_is_enum_cursor_name(const char *n);
+CplanRespondTo cplan_respond_to_static(Compiler *c, int id, int recv, TyKind rt, const char *qm,
+                                       int argc, const int *argv, int force_ia);
+int cplan_nil_responds_static(Compiler *c, int id, const char *qm, int argc, const int *argv, int *prog);
+int cplan_static_respond_to_cond(Compiler *c, int pred);
 
 #endif

@@ -55,7 +55,7 @@ static int call_is_chain_receiver_with_block(Compiler *c, int id) {
     /* to_a / entries ignore their block: `arr.map.to_a { }` is the
        Enumerator's elements */
     { const char *cn = nt_str(nt, n, "name");
-      if (cn && (sp_streq(cn, "each") || is_to_array_alias(cn))) return 0; }
+      if (cn && (sp_streq(cn, "each") || is_to_array_alias(cn) || is_with_object_alias(cn))) return 0; }
     return 1;
   }
   return 0;
@@ -348,7 +348,11 @@ int infer_numeric_call(Compiler *c, int id, TyKind rt, TyKind *out) {
      is boxed (Float, or Int for an in-range Int receiver) -> poly. */
   if ((ty_is_int_or_float(rt)) && sp_streq(name, "clamp") && argc == 1 &&
       comp_ntype(c, argv[0]) == TY_FLOAT_RANGE) { *out = TY_POLY; return 1; }
-  if (rt == TY_INT && sp_streq(name, "round") && nt_argv_kwh(nt, argv, argc) >= 0) { *out = TY_INT; return 1; }
+  /* round(n, half:) with a count that may be negative may pass the word, as
+     the keyword-less round does: a boxed Integer or Bignum (sp_int_round_half) */
+  if (rt == TY_INT && sp_streq(name, "round") && nt_argv_kwh(nt, argv, argc) >= 0)
+    { *out = argc == 2 && !(nt_kind(nt, argv[0]) == NK_IntegerNode && nt_int(nt, argv[0], "value", 0) >= 0)
+             ? TY_POLY : TY_INT; return 1; }
   if (rt == TY_INT && sp_streq(name, "quo") && argc == 1 && comp_ntype(c, argv[0]) == TY_FLOAT) { *out = TY_FLOAT; return 1; }
   /* by anything but an Integer (a Rational, a Bignum, a value known only at
      run time) quo is the boxed one, which may answer a Float or a big
@@ -2487,7 +2491,7 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
     /* a block goes to each class's `&blk`; a yielding initialize has none,
        and takes a literal spliced into its arm -- this one, or the one a
        yielding method forwarding its own block inlines with (codegen's
-       ctor_block_dispatchable) */
+       ctor_block_arm_refused) */
     int blk = nt_ref(nt, id, "block");
     int blk_ok = blk < 0 || nt_kind(nt, blk) == NK_BlockNode;
     if (!blk_ok && nt_kind(nt, blk) == NK_BlockArgumentNode) {

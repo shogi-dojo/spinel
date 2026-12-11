@@ -2765,7 +2765,7 @@ static void emit_boxed_impl(Compiler *c, int node, Buf *b) {
        including a nullable result or an early next. */
     /* (and so can an Integer tail that may be nil, where the yield's own
        slot, another site's, holds no nil: `{ |x| n += x if x > 5 }`) */
-    if (ty_is_string(bt) || (oint_kind(bt) && ttail >= 0 && node_is_oint(c, ttail) && !node_is_oint(c, node))) {
+    if (ty_is_string(bt) || (oint_kind(bt) && ttail >= 0 && repr_opt_producer(c, ttail) && !repr_opt_producer(c, node))) {
       emit_block_invoke(c, node, b, 0, 1, TY_POLY);
       RC(RF_YIELD, RW_YIELD);
       return;
@@ -4642,7 +4642,11 @@ static void cm_self_cls_visit(Compiler *c, CmSelfClsWalk *w, int si) {
   w->ix[si] = w->low[si] = ++w->next;
   w->stk[w->nstk++] = si;
   /* (a method whose environment is kept per class loads the one of the class it is called on, env_per_class) */
-  int ans = class_reopen_own_cmethod(c, si) || cplan_kern_site_by_class(c, si) || env_per_class(c, s) || dsm_memo_host(c, si) >= 0,
+  /* (a version entry of a Class or Module reopening's method runs on whichever class the call is on, as the
+     method its arms call does: class_reopen_own_cmethod answers the table's method, not the entry) */
+  int reopen_entry = s->entry && s->class_id >= 0 &&
+                     (s->class_id == comp_core_class(c, CORE_CLASS_REOPEN) || s->class_id == module_reopen_class(c));
+  int ans = reopen_entry || class_reopen_own_cmethod(c, si) || cplan_kern_site_by_class(c, si) || env_per_class(c, s) || dsm_memo_host(c, si) >= 0,
       has_desc = 0;
   /* a descendant some reached code names (comp_new_receiver), off the
      class's descendant list rather than every class (#10546); a site
@@ -9930,6 +9934,16 @@ static int emit_thread_param_unbox(Compiler *c, LocalVar *lv, const char *bpn, c
   return 1;
 }
 
+/* strbuf_var_handle for a fiber body's last statement, which no statement
+   holds: an element read (`cfg.settings["k"]`) emits its receiver's
+   prelude into pre */
+static int fiber_tail_str_handle(Compiler *c, int last, Buf *pre, Buf *ref) {
+  CgPre sv = cg_pre_enter(pre, 1);
+  int ok = strbuf_var_handle(c, last, ref);
+  cg_pre_leave(sv);
+  return ok;
+}
+
 static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int size_node) {
   nd_stamp(nt_ref(c->nt, id, "block"), ND_BLOCK_PROC);   /* the body is a function of its own */
   const NodeTable *nt = c->nt;
@@ -10405,6 +10419,7 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
       Repr lr = repr_of(c, last);
       TyKind lty = lr.as_ty;
       Buf sref_fb; memset(&sref_fb, 0, sizeof sref_fb);
+      Buf pre_fb; memset(&pre_fb, 0, sizeof pre_fb);
       if (as_gen && stmt_is_yielder_push(c, last, bp0)) {
         /* A generator ending in a bare `y << v` yields v, then terminates with
            the yielder as its result, which `<<` answers. */
@@ -10421,13 +10436,16 @@ static void emit_fiber_new_here(Compiler *c, int id, Buf *b, int as_gen, int siz
       }
       /* a String the rule shares is the thread's value
          itself (`Thread.new { s }.value << x` changes s): its handle, boxed */
-      else if ((ty_is_string(lty)) && strbuf_var_handle(c, last, &sref_fb)) {
+      else if ((ty_is_string(lty)) && fiber_tail_str_handle(c, last, &pre_fb, &sref_fb)) {
+        if (pre_fb.p) buf_puts(pb, pre_fb.p);
         buf_puts(pb, "    _fb->yielded_value = ");
         str_box_handle(pb, sref_fb.p);
         buf_puts(pb, ";\n");
         free(sref_fb.p);
+        free(pre_fb.p);
       }
       else {
+        free(pre_fb.p);
         Buf pre2 = {0}, vb = {0};
         CgPre sv2 = cg_pre_enter(&pre2, 1);
         /* an Integer / Float with its nil beside the value boxes as that oint */
@@ -18594,7 +18612,7 @@ int emit_super_inline(Compiler *c, int id, Buf *b, int indent, int as_expr) {
     char rvbuf[32]; snprintf(rvbuf, sizeof rvbuf, "_t%d", rtag);
     /* the super's own form: its oint where it answers one (a block that
        can answer nil) */
-    int ro = oint_kind(rt) && node_is_oint(c, id);
+    int ro = oint_kind(rt) && repr_opt_producer(c, id);
     /* the proc's answer stays boxed for the tail to read with its nil */
     if (ro && yslot) { g_yield_slot_ty = TY_POLY; g_yield_slot_handle = 0; }
     emit_indent(b, din); emit_res_ctype_h(c, rt, rt_h, ro, b);
@@ -23045,29 +23063,84 @@ static int types_json_return_nullable(Compiler *c, const Scope *s, int *nullable
    warning per method whose signature degraded to untyped. Positions come from
    the parser's node_line/node_col/node_file (the --debug machinery), so
    the driver enables it. */
+/* Whether --emit-types writes a record for node id, and the type it writes
+   in *t (and the parameter's slot in *param_slot for a parameter). */
+static int types_json_kept(Compiler *c, int id, TyKind *t, const LocalVar **param_slot) {
+  const NodeTable *nt = c->nt;
+  *t = comp_ntype_settled(c, id);
+  *param_slot = NULL;
+  /* A parameter is not an expression the typer stamps, so it had no record
+     and a consumer found no declaration to go to, and hover on it answered
+     the def's signature. Its type is the slot's, the one the signature
+     prints for it: untyped for a widened slot, so the parameter's own
+     record says what the warning on it says (#4557). */
+  { const char *pn = nt_is_param_kind(nt_kind(nt, id)) ? nt_str(nt, id, "name") : NULL;
+    if (pn && *pn && c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
+      LocalVar *pl = scope_local(&c->scopes[c->nscope[id]], pn);
+      *t = (pl && pl->type != TY_UNKNOWN) ? pl->type : TY_POLY;
+      *param_slot = pl;
+    }
+    else if (ty_is_unknown_or_void(*t)) return 0; }
+  if (nt_int(nt, id, "node_line", 0) <= 0) return 0;
+  return !node_in_unwritten_method(c, id);
+}
+
+/* A record's place: the file's path (two ids can name one path, see
+   nt_file_path), the span and the kind. */
+typedef struct { const char *path; int ln, col, eln, ecol, id; const char *kind; } TypesJsonPlace;
+
+static int types_json_place_cmp(const void *x, const void *y) {
+  const TypesJsonPlace *a = x, *b = y;
+  int d = strcmp(a->path, b->path);
+  if (d) return d;
+  if (a->ln != b->ln) return a->ln < b->ln ? -1 : 1;
+  if (a->col != b->col) return a->col < b->col ? -1 : 1;
+  if (a->eln != b->eln) return a->eln < b->eln ? -1 : 1;
+  if (a->ecol != b->ecol) return a->ecol < b->ecol ? -1 : 1;
+  return strcmp(a->kind, b->kind);
+}
+
+/* The nodes whose record shares its place with another record: Spinel
+   analyzed the body they are in more than once (a module's method for the
+   module and for each class that includes it, a class method that calls
+   `new` for each subclass), and each analysis has a node there. A malloc'd
+   flag per node id, the caller frees. */
+static char *types_json_shared_places(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  int n = nt->count < c->node_cap ? nt->count : c->node_cap;
+  char *shared = sp_xcalloc(n > 0 ? n : 1, 1);
+  TypesJsonPlace *ps = sp_xcalloc(n > 0 ? n : 1, sizeof *ps);
+  int np = 0;
+  for (int id = 0; id < n; id++) {
+    TyKind t; const LocalVar *slot;
+    if (!types_json_kept(c, id, &t, &slot)) continue;
+    TypesJsonPlace *p = &ps[np++];
+    p->path = emit_file_path(c, (int)nt_int(nt, id, "node_file", 0));
+    p->ln = (int)nt_int(nt, id, "node_line", 0);
+    p->col = (int)nt_int(nt, id, "node_col", 0);
+    p->eln = (int)nt_int(nt, id, "node_end_line", 0);
+    p->ecol = (int)nt_int(nt, id, "node_end_col", 0);
+    p->kind = nt_type(nt, id) ? nt_type(nt, id) : "";
+    p->id = id;
+  }
+  qsort(ps, np, sizeof *ps, types_json_place_cmp);
+  for (int i = 1; i < np; i++)
+    if (types_json_place_cmp(&ps[i - 1], &ps[i]) == 0)
+      shared[ps[i - 1].id] = shared[ps[i].id] = 1;
+  free(ps);
+  return shared;
+}
+
 static char *build_types_json(Compiler *c) {
   const NodeTable *nt = c->nt;
   Buf b; memset(&b, 0, sizeof b);
   buf_puts(&b, "{\n  \"types\": [\n");
   int tn = 0;
+  char *shared = types_json_shared_places(c);
   for (int id = 0; id < nt->count && id < c->node_cap; id++) {
-    TyKind t = comp_ntype_settled(c, id);
-    /* A parameter is not an expression the typer stamps, so it had no record
-       and a consumer found no declaration to go to, and hover on it answered
-       the def's signature. Its type is the slot's, the one the signature
-       prints for it: untyped for a widened slot, so the parameter's own
-       record says what the warning on it says (#4557). */
-    const LocalVar *param_slot = NULL;
-    { const char *pn = nt_is_param_kind(nt_kind(nt, id)) ? nt_str(nt, id, "name") : NULL;
-      if (pn && *pn && c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
-        LocalVar *pl = scope_local(&c->scopes[c->nscope[id]], pn);
-        t = (pl && pl->type != TY_UNKNOWN) ? pl->type : TY_POLY;
-        param_slot = pl;
-      }
-      else if (ty_is_unknown_or_void(t)) continue; }
+    TyKind t; const LocalVar *param_slot;
+    if (!types_json_kept(c, id, &t, &param_slot)) continue;
     int ln = (int)nt_int(nt, id, "node_line", 0);
-    if (ln <= 0) continue;
-    if (node_in_unwritten_method(c, id)) continue;
     int col = (int)nt_int(nt, id, "node_col", 0);
     int fid = (int)nt_int(nt, id, "node_file", 0);
     if (tn > 0) buf_puts(&b, ",\n");
@@ -23101,6 +23174,17 @@ static char *build_types_json(Compiler *c) {
     { int nullable = 0;
       if (types_json_nullable(c, id, t, param_slot, &nullable))
         buf_puts(&b, nullable ? ",\"nullable\":true" : ",\"nullable\":false"); }
+    /* a record that shares its place with another one says whose analysis
+       it is: the class or module of the method it is in, as a def's record
+       says it (below) */
+    if (shared[id] && nt_kind(nt, id) != NK_DefNode &&
+        c->nscope && c->nscope[id] >= 0 && c->nscope[id] < c->nscopes) {
+      const Scope *s = &c->scopes[c->nscope[id]];
+      buf_puts(&b, ",\"owner\":\"");
+      json_escape_into(&b, s->class_id >= 0 ? c->classes[s->class_id].name : "Object");
+      buf_puts(&b, "\"");
+      if (s->is_cmethod) buf_puts(&b, ",\"singleton\":true");
+    }
     /* a def's `type` is the def expression's value (a Symbol); the method
        type it declares is the `signature`, the same text --emit-rbs writes
        for it, so a consumer needs no second pass for the inferred
@@ -23130,6 +23214,7 @@ static char *build_types_json(Compiler *c) {
     buf_puts(&b, "}");
     tn++;
   }
+  free(shared);
   buf_puts(&b, "\n  ],\n  \"diagnostics\": [\n");
   int dn = 0;
   /* the refusals, in the order the compile met them */
@@ -23430,7 +23515,7 @@ static int program_needs_class_machinery(Compiler *c) {
   unsigned char *dsl = c->nclasses > 0 ? scan_dsl_arg_nodes(c) : NULL;
   if (c->nclasses > 0) {
     for (int i = 0; i < nt->count && i < c->node_cap; i++) {
-      if ((dsl && dsl[i]) || node_scope_unemitted(c, i)) continue;
+      if ((dsl && dsl[i]) || node_scope_unemitted(c, i) || cg_node_only_pruned_const_val(c, i)) continue;
       NodeKind ik = nt_kind(nt, i);
       /* a statement list's value is its last statement's, judged on its own
          (as scan_prologue_features reads it); `class << self`'s `self` is a
@@ -23462,7 +23547,7 @@ static int program_needs_class_machinery(Compiler *c) {
   for (int i = 0; i < nt->count && !need; i++) {
     const char *ty = nt_type(nt, i);
     NodeKind ty_k = nt_kind(nt, i);
-    if (!ty || (dsl && dsl[i]) || node_scope_unemitted(c, i)) continue;
+    if (!ty || (dsl && dsl[i]) || node_scope_unemitted(c, i) || cg_const_node_pruned(i)) continue;
     if (ty_k == NK_CallNode) {
       const char *nm = nt_str(nt, i, "name");
       if (nm && (sp_streq(nm, "class") || sp_streq(nm, "is_a?") ||
@@ -23868,7 +23953,7 @@ static void scan_prologue_features(Compiler *c) {
           "Refinements are not supported by AOT compilation: scope-keyed dispatch is "
           "incompatible with direct C calls. Reopen the class instead (see docs/limitations.md)");
     }
-    if (node_scope_unemitted(c, i)) continue;
+    if (node_scope_unemitted(c, i) || cg_const_node_pruned(i)) continue;
     if (ty_k == NK_BackReferenceReadNode || ty_k == NK_NumberedReferenceReadNode)
       g_reads_match_regs = 1;
     /* An exception is in flight (sp_inflight_cause) only while the body of
@@ -23943,14 +24028,14 @@ static void scan_prologue_features(Compiler *c) {
      interns `ffi_func :f, [:int], :int`'s Symbols too) and no other Symbol
      node exists anywhere */
   if (!g_uses_symbols && c->nsymbols > 0) {
-    int dsl_only = dsl_args != NULL;
+    int dsl_only = dsl_args != NULL || cg_has_pruned_consts();
     /* the Symbol nodes' values, gathered and sorted once: each table entry
        is then a binary search, where a scan of every node per entry was
        quadratic in the program */
     const char **vals = NULL;
     int nv = 0, cap = 0;
     for (int i = comp_kind_first(c, NK_SymbolNode); i >= 0 && dsl_only; i = comp_kind_next(c, i)) {
-      if (!dsl_args[i]) { dsl_only = 0; break; }
+      if (!(dsl_args && dsl_args[i]) && !cg_const_node_pruned(i)) { dsl_only = 0; break; }
       const char *v = nt_str(nt, i, "value");
       if (!v) continue;
       SP_VEC_ENSURE(vals, cap, nv + 1, 16);
@@ -24068,7 +24153,7 @@ static void scan_prologue_features(Compiler *c) {
     const char **ffi_names = ffi_binding_names(c, &nffi);
     for (int i = 0; i < nt->count && i < c->node_cap; i++) {
       if (nt_kind(nt, i) == NK_DefNode && !an_def_value_used(nt, par, i)) continue;
-      if (dsl && dsl[i]) continue;
+      if ((dsl && dsl[i]) || cg_const_node_pruned(i)) continue;
       /* `M.f(...)` where f is one of M's ffi_func bindings: a direct C call,
          and M there is no Class value anything renders */
       if (par && nt_kind(nt, i) == NK_ConstantReadNode && ffi_binding_receiver(c, par, i, ffi_names, nffi)) continue;
@@ -28308,6 +28393,7 @@ static void emit_runtime_include(Compiler *c, Buf *b, int blank) {
    big Rational literal that are past sp_int themselves. */
 static void bigl_intern_program(Compiler *c) {
   for (int id = 0; id < c->nt->count; id++) {
+    if (cg_const_node_pruned(id)) continue;
     NodeKind k = nt_kind(c->nt, id);
     if (k == NK_IntegerNode) {
       const char *bv = nt_str(c->nt, id, "bigval");
@@ -28772,6 +28858,7 @@ char *codegen_program(const NodeTable *nt) {
      emissions are gated on them (a `puts "hello"` program gets none). */
   cg_prog_flags_reset();
   intern_super_respond_names(c);   /* names the symbol table must list */
+  cg_prune_unread_pure_consts(c);
   g_needs_class_machinery = program_needs_class_machinery(c);
   scan_prologue_features(c);
   refuse_syserr_errno_const(c);
@@ -29122,6 +29209,7 @@ char *codegen_program(const NodeTable *nt) {
     buf_puts(&b, "static inline sp_Bigint *sp_bigl_get(int i) { return sp_bigl[i]; }\n\n");
   }
   for (int i = 0; i < c->nconsts; i++) {
+    if (cg_const_pruned(c, i)) continue;
     LocalVar *lv = &c->consts[i];
     /* `NAME = nil` still needs a slot: the assignment and every read reference
        cst_NAME, so skipping the declaration left an undeclared identifier
@@ -29168,6 +29256,7 @@ char *codegen_program(const NodeTable *nt) {
       emit_global_mark_line(c, lr.as_ty, lr.handle, name, &mk);
     }
     for (int i = 0; i < c->nconsts; i++) {
+      if (cg_const_pruned(c, i)) continue;
       LocalVar *lv = &c->consts[i];
       if (!is_scalar_ret(lv->type)) continue;
       char name[512]; snprintf(name, sizeof name, "cst_%s", lv->name);
@@ -29246,8 +29335,9 @@ char *codegen_program(const NodeTable *nt) {
   g_exc_reinit_hook = exc_has_reopen_initialize(c);
   /* a Range with boxed ends (sp_range_new_box) may turn out a Range of objects */
   for (int i = 0; i < c->nt->count && !g_obj_range_used; i++)
-    if (repr_as_ty(c, i) == TY_OBJ_RANGE ||
-        (nt_kind(c->nt, i) == NK_RangeNode && repr_of(c, i).kind == RK_BOXED)) g_obj_range_used = 1;
+    if (!cg_const_node_pruned(i) &&
+        (repr_as_ty(c, i) == TY_OBJ_RANGE ||
+         (nt_kind(c->nt, i) == NK_RangeNode && repr_of(c, i).kind == RK_BOXED))) g_obj_range_used = 1;
   for (int k = 0; k < c->nclasses; k++)
     if (class_succ_dispatched(c, k) || class_range_linear(c, k)) { g_has_user_succ = 1; break; }
   for (int k = 0; k < c->nclasses; k++)
