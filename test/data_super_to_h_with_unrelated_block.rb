@@ -2,6 +2,9 @@ class Tuple
   def to_h
     yield :test, 1
   end
+  alias to_hash to_h
+
+  def method = :get
 end
 
 Piece = Data.define(:word, :reading) do
@@ -9,4 +12,7 @@ Piece = Data.define(:word, :reading) do
 end
 
 p Piece.new("word", nil).to_h
-p Tuple.new.to_h { |key, value| { key => value } }
+tuple = Tuple.new
+p tuple.to_h { |key, value| { key => value } }
+p tuple.to_hash { |key, value| [key, value] }
+p tuple.method

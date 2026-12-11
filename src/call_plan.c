@@ -1756,8 +1756,9 @@ static int calls_method_by_another_name(const NodeTable *nt, int id, const char 
   const char *cn = nt_str(nt, id, "name");
   if (sp_streq(cn, "method") || sp_streq(cn, "public_method") || sp_streq(cn, "instance_method") ||
       sp_streq(cn, "public_instance_method") || sp_streq(cn, "singleton_method"))
-    return spelled_name(nt, call_arg(nt, id, 0), m) != 0;
-  return sp_streq(cn, "alias_method") && spelled_name(nt, call_arg(nt, id, 1), m) != 0;
+    return call_arg(nt, id, 0) >= 0 && spelled_name(nt, call_arg(nt, id, 0), m) != 0;
+  return sp_streq(cn, "alias_method") && call_arg(nt, id, 1) >= 0 &&
+         spelled_name(nt, call_arg(nt, id, 1), m) != 0;
 }
 
 #define MAY_GET_BLOCK_MAX_DEPTH 32
@@ -1834,7 +1835,15 @@ static int program_calls_with_block(Compiler *c, const char *name, int owner) {
   const NodeTable *nt = c->nt;
   for (int id = 0; id < nt->count; id++) {
     NodeKind k = nt_kind(nt, id);
-    if (calls_method_by_another_name(nt, id, name)) return 1;
+    if (calls_method_by_another_name(nt, id, name)) {
+      if (k == NK_AliasMethodNode) {
+        const Scope *scope = comp_scope_of(c, id);
+        int cls = scope && scope->class_id >= 0 ? scope->class_id : c->node_cbody[id];
+        if (cls >= 0 && !comp_class_is_module(c, &c->classes[cls]) &&
+            !is_descendant(c, cls, owner) && !is_descendant(c, owner, cls)) continue;
+      }
+      return 1;
+    }
     if ((k != NK_CallNode && !nt_is_super_kind(k)) || !passes_block(c, id)) continue;
     if (k == NK_CallNode) {
       const char *cn = nt_str(nt, id, "name");
