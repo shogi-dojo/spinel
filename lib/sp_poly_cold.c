@@ -3588,6 +3588,7 @@ sp_bool sp_poly_responds_builtin_ex(sp_RbVal v, const char *m, int has_console) 
     volatile struct sp_Exception_s *ve = (volatile struct sp_Exception_s *)v.v.p;
     if (strcmp(m, "key") == 0)
       return sp_exc_is_a(ve, "KeyError") || sp_exc_is_a(ve, "NoMatchingPatternKeyError");
+    if (strcmp(m, "matchee") == 0) return sp_exc_is_a(ve, "NoMatchingPatternKeyError");
     if (strcmp(m, "receiver") == 0)
       return sp_exc_is_a(ve, "NameError") || sp_exc_is_a(ve, "FrozenError") || sp_exc_is_a(ve, "KeyError");
     if (strcmp(m, "name") == 0) return sp_exc_is_a(ve, "NameError");
@@ -7997,6 +7998,7 @@ sp_RbVal sp_poly_exc_acc(sp_RbVal v, const char *which) {
   if (!strcmp(which, "column"))  return sp_exc_parse_column_acc(e);
   if (!strcmp(which, "key"))     return sp_exc_key_acc(e);
   if (!strcmp(which, "receiver")) return sp_exc_receiver_acc(e);
+  if (!strcmp(which, "matchee")) return sp_exc_matchee_acc(e);
   if (!strcmp(which, "name"))    return sp_exc_name_acc(e);
   if (!strcmp(which, "path"))    return sp_exc_path_acc(e);
   if (!strcmp(which, "status"))  return sp_box_int(sp_exc_status_acc(e));
@@ -8508,6 +8510,7 @@ sp_RbVal sp_poly_hash_merge_blk(sp_RbVal recv, sp_RbVal other, sp_Proc *blk, con
         }
         if (rh->ident == ident_before && rh->cap == cap_before && rh->len == len_before &&
             idx < rh->cap && !rh->occ[idx]) {
+          sp_hash_iter_check_add(rh);
           sp_gc_wb(rh);
           rh->keys[idx] = sk;
           rh->vals[idx] = v;
@@ -11144,9 +11147,9 @@ static sp_RbVal sp_cold_range_new(sp_RbVal f, sp_RbVal l, sp_int x) {
   if ((ft || lt) && (ft || fn) && (lt || ln))
     return sp_box_trange(sp_trange_new(ft ? (sp_Time *)f.v.p : NULL, lt ? (sp_Time *)l.v.p : NULL, x));
   if (ft || lt) sp_raise_cls("ArgumentError", "bad value for range");
-  int fo = f.tag == SP_TAG_OBJ && f.cls_id >= 0, lo = l.tag == SP_TAG_OBJ && l.cls_id >= 0;
+  int fo = (f.tag == SP_TAG_OBJ && f.cls_id >= 0) || f.tag == SP_TAG_BOOL, lo = (l.tag == SP_TAG_OBJ && l.cls_id >= 0) || l.tag == SP_TAG_BOOL;
   if ((fo || lo) && (fo || fn) && (lo || ln)) {
-    if (fo && lo) { sp_bool ok = FALSE; sp_poly_cmp(f, l, &ok); if (!ok) sp_raise_cls("ArgumentError", "bad value for range"); }
+    if (fo && lo) { sp_bool ok = FALSE; if (f.tag == SP_TAG_BOOL || l.tag == SP_TAG_BOOL) ok = f.tag == l.tag && f.v.b == l.v.b; else sp_poly_cmp(f, l, &ok); if (!ok) sp_raise_cls("ArgumentError", "bad value for range"); }
     return sp_box_orange(sp_orange_new(f, l, x));
   }
   if (f.tag == SP_TAG_FLT || (fn && l.tag == SP_TAG_FLT))
@@ -14502,6 +14505,7 @@ static void sp_PolyPolyHash_set_hashed(sp_PolyPolyHash *h, sp_RbVal k, sp_RbVal 
     }
     idx = (idx + 1) & h->mask;
   }
+  sp_hash_iter_check_add(h);
   /* An identity Hash stores the very value whose identity it hashed.
      An ordinary Hash stores a frozen copy of a mutable String key; an
      instance of a String subclass (a String with a scan of its class's
@@ -18677,6 +18681,7 @@ void sp_StrPolyHash_set(sp_StrPolyHash *h, const char *k, sp_RbVal v) {
     }
     idx = (idx + 1) & h->mask;
   }
+  sp_hash_iter_check_add(h);
   if (!sp_str_is_frozen_val(k)) {
     SP_GC_ROOT(h);
     SP_GC_ROOT_STR(k);
