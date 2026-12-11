@@ -1707,6 +1707,23 @@ static int yic_is_closure_call(const NodeTable *nt, int node) {
 static int yic_names_block_given(const char *nm) {
   return nm && (sp_streq(nm, "block_given?") || sp_streq(nm, "iterator?"));
 }
+/* The name node n gives a method, a Symbol or a String literal's, or NULL */
+static const char *yic_literal_name(const NodeTable *nt, int n) {
+  if (n < 0) return NULL;
+  NodeKind k = nt_kind(nt, n);
+  return k == NK_SymbolNode ? nt_str(nt, n, "value") : k == NK_StringNode ? nt_str(nt, n, "content") : NULL;
+}
+/* Does node id define a method of either name: a def, an alias, or a
+   define_method / alias_method (lowered to defs only after this pass)? */
+static int yic_defines_block_given(const NodeTable *nt, int id) {
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_DefNode) return yic_names_block_given(nt_str(nt, id, "name"));
+  if (k == NK_AliasMethodNode) return yic_names_block_given(yic_literal_name(nt, nt_ref(nt, id, "new_name")));
+  const char *cn = k == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+  if (!cn || (!is_define_method_name(cn) && !is_alias_method_name(cn))) return 0;
+  int an = 0; const int *av = nt_call_args(nt, id, &an);
+  return an > 0 && yic_names_block_given(yic_literal_name(nt, av[0]));
+}
 /* Does the program define a method of either name? Then a bare call may be
    that method's (emit_kernel_fn asks the self chain), so no closure's call
    is rewritten and each is left to codegen as before. */
@@ -1716,7 +1733,7 @@ static int yic_program_defines_block_given(const NodeTable *nt) {
   if (seen == nt) return answer;
   seen = nt; answer = 0;
   for (int id = 0; id < nt->count && !answer; id++)
-    if (nt_kind(nt, id) == NK_DefNode && yic_names_block_given(nt_str(nt, id, "name"))) answer = 1;
+    if (yic_defines_block_given(nt, id)) answer = 1;
   return answer;
 }
 static int yic_is_block_given(const NodeTable *nt, int node) {
@@ -26251,17 +26268,26 @@ static int local_class_test(const Compiler *c, const NodeTable *nt, int pred, in
    settled type is decided for those two alone, as no Array: the other forms
    and classes are left to the run-time test for it, because an object's
    class may be an Array's subclass. */
+/* Does subtree n write local nm? */
+static int ts_subtree_writes(const NodeTable *nt, int n, const char *nm, int depth) {
+  if (n < 0 || depth > 512) return depth > 512;
+  if (nt_is_lvar_write_kind(nt_kind(nt, n)) && sp_streq(nt_str(nt, n, "name"), nm)) return 1;
+  int ch;
+  for (NtChildIter ci = nt_children(nt, n); nt_child_next(nt, &ci, &ch); )
+    if (ts_subtree_writes(nt, ch, nm, depth + 1)) return 1;
+  return 0;
+}
 /* Is lv, of settled scalar type t, a value of exactly that class that
-   cannot be nil? Decided only in a type clone (make_type_clones), whose
-   every call passes its parameter one settled type, so its locals' types
-   follow from that and are not still moving as another method's may be
-   (a builtin's Integer under --int-overflow=promote, a slot the re-narrow
-   widens). An Integer or a
-   Float slot holds a nil only as an sp_oint / sp_ofloat (the flags
-   slot_is_oint reads); a Symbol and a Range have no nil of their own (a
-   `= nil` default on one boxes it). A String can be NULL. */
-static int settled_scalar_never_nil(const Scope *s, const LocalVar *lv, TyKind t) {
-  if (!s || !lv || !s->ts_source) return 0;
+   cannot be nil? Decided only for a type clone's (make_type_clones) own
+   parameter that its body never writes: every call passes it one settled
+   type, keyed only where the argument holds no nil (ts_site_type), so it
+   is not still moving as another method's may be (a builtin's Integer
+   under --int-overflow=promote, a slot the re-narrow widens). A String can
+   be NULL, so it is never decided. */
+static int settled_scalar_never_nil(Compiler *c, const Scope *s, const LocalVar *lv, TyKind t) {
+  /* (a local's nil flags are set only after these folds: a `y = nil`
+     beside `y = 1 if cond` would read as an Integer that is never nil) */
+  if (!s || !lv || !s->ts_source || !lv->is_param || !lv->name || ts_subtree_writes(c->nt, s->body, lv->name, 0)) return 0;
   switch (t) {
   case TY_INT: case TY_FLOAT:
     return !(lv->nullable_int || lv->box_nullable || lv->nil_passed || lv->or_written || lv->maybe_unset);
@@ -26275,7 +26301,7 @@ static int settled_scalar_never_nil(const Scope *s, const LocalVar *lv, TyKind t
 static int settled_local_is_a(Compiler *c, const Scope *s, const LocalVar *lv, TyKind t, const char *kn, int mod, int exact, int case_eq) {
   /* a scalar that cannot be nil is an instance of exactly its own class's
      chain (the modules the program mixes into it included) */
-  if (settled_scalar_never_nil(s, lv, t)) return ty_matches_class(c, t, kn, mod, exact);
+  if (settled_scalar_never_nil(c, s, lv, t)) return ty_matches_class(c, t, kn, mod, exact);
   /* a Class or Module value is no instance of a builtin value class (an
      Integer, a Float, a String, a Symbol, an Array, a Hash, nil's class):
      the arm of `other.is_a?(Integer)` a Class argument cannot take is
@@ -26328,7 +26354,7 @@ static int fold_case_when_classes(Compiler *c, int id, int *blocks) {
     if (!cv || nc <= 0) dead = 0;
     for (int j = 0; dead && j < nc; j++) {
       /* (`when nil` on a local that cannot hold nil: NilClass === v never holds) */
-      if (nt_kind(nt, cv[j]) == NK_NilNode && settled_scalar_never_nil(s, lv, t)) continue;
+      if (nt_kind(nt, cv[j]) == NK_NilNode && settled_scalar_never_nil(c, s, lv, t)) continue;
       if (nil_param) {
         /* (nil is NilClass, Object, Kernel and BasicObject alone) */
         const char *nk = nt_kind(nt, cv[j]) == NK_ConstantReadNode ? key_name(c, cv[j]) : NULL;
@@ -45058,13 +45084,14 @@ static int pdl_body_reads(const NodeTable *nt, int id, const char **names, int n
 }
 /* The guard of a moved default, `p = v if :__sp_absent == p`: the symbol is
    the receiver, so Symbol#== (identity) tells an omitted argument, and an
-   argument's own == is never called. */
+   argument's own == is never called; the call is the builtin's (bs_bcall),
+   so a program that reopens Symbol#== does not reach it either. */
 static int pdl_absent_guard(BsB *b, const char *pname, int v, long long line) {
   int sym2 = bs_new(b, "SymbolNode");
   if (sym2 < 0) return -1;
   nt_node_set_str(b->nt, sym2, "value", "__sp_absent");
   int rd = bs_read(b, pname);
-  int pred = bs_call(b, sym2, "==", &rd, 1);
+  int pred = bs_bcall(b, sym2, "==", &rd, 1);   /* the builtin's, not a reopened Symbol#== */
   int bind = bs_write(b, pname, v);
   int guard = bs_if(b, pred, &bind, 1, NULL, 0);
   if (!b->ok || rd < 0 || pred < 0 || bind < 0 || guard < 0) return -1;
