@@ -742,7 +742,20 @@ static int emit_array_block_index(Compiler *c, int id, int recv, TyKind rt, cons
     else
       buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_%sArray_length(_t%d); _t%d++) {\n",
                  ti, ti, k, trecv, ti);
-    if (bp) {
+    int np = 0; while (block_param_name(c, block, np)) np++;
+    if (rt == TY_POLY_ARRAY && block_binds_gathered(c, block)) {
+      char vals[96];
+      snprintf(vals, sizeof vals, "sp_yielded_args(0, sp_PolyArray_get(_t%d, _t%d))", trecv, ti);
+      emit_boxed_step_binds(c, block, vals, g_pre, g_indent + 1, 0);
+    }
+    else if (rt == TY_POLY_ARRAY && np >= 2 && !block_param_is_multi(c, block, 0)) {
+      int te = ++g_tmp;
+      emit_indent(g_pre, g_indent + 1);
+      buf_printf(g_pre, "sp_RbVal _t%d = sp_PolyArray_get(_t%d, _t%d); SP_GC_ROOT_RBVAL(_t%d);\n",
+                 te, trecv, ti, te);
+      emit_autosplat_params(c, block, np, te, g_indent + 1);
+    }
+    else if (bp) {
       emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "lv_%s = ", bp);
       bp_elem_read(c, block, bpo, k, trecv, ti, g_pre); buf_puts(g_pre, ";\n");
     }
