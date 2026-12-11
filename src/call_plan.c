@@ -1756,8 +1756,9 @@ static int calls_method_by_another_name(const NodeTable *nt, int id, const char 
   const char *cn = nt_str(nt, id, "name");
   if (sp_streq(cn, "method") || sp_streq(cn, "public_method") || sp_streq(cn, "instance_method") ||
       sp_streq(cn, "public_instance_method") || sp_streq(cn, "singleton_method"))
-    return spelled_name(nt, call_arg(nt, id, 0), m) != 0;
-  return sp_streq(cn, "alias_method") && spelled_name(nt, call_arg(nt, id, 1), m) != 0;
+    return call_arg(nt, id, 0) >= 0 && spelled_name(nt, call_arg(nt, id, 0), m) != 0;
+  return sp_streq(cn, "alias_method") && call_arg(nt, id, 1) >= 0 &&
+         spelled_name(nt, call_arg(nt, id, 1), m) != 0;
 }
 
 #define MAY_GET_BLOCK_MAX_DEPTH 32
@@ -1822,35 +1823,48 @@ static int passes_block(Compiler *c, int id) {
   return !m || method_may_get_block(c, m);
 }
 
-/* Can a block reach a program method named name? A call of it with a block (a literal one or a `&` argument); a
+static int ct_cls_fact_excludes_subtree(Compiler *c, int r, int k, int mode);
+/* Can a block reach name on owner or a subclass of it? A call of it with a block (a literal one or a `&` argument); a
    super with one from a method of that name, whose block a bare super above it hands on; a send of the name with a
    block; or a way to call it by another name: a Method of it (`method(:to_h)`, `instance_method(:to_h)`), whose
    `call` takes a block, or an alias. A name only the run gives counts as the name. A call on a receiver typed as a
    builtin value (`pairs.to_h { ... }` on an Array or a Hash) runs the builtin's method, not the program's; any other
    receiver, an untyped or boxed one included, counts. Only blocks written in the program count, and a block passed
    on through `...` (passes_block). */
-static int program_calls_with_block(Compiler *c, const char *name) {
+static int program_calls_with_block(Compiler *c, const char *name, int owner) {
   const NodeTable *nt = c->nt;
   for (int id = 0; id < nt->count; id++) {
     NodeKind k = nt_kind(nt, id);
-    if (calls_method_by_another_name(nt, id, name)) return 1;
+    if (calls_method_by_another_name(nt, id, name)) {
+      if (k == NK_AliasMethodNode) {
+        const Scope *scope = comp_scope_of(c, id);
+        int cls = scope && scope->class_id >= 0 ? scope->class_id : c->node_cbody[id];
+        if (cls >= 0 && !comp_class_is_module(c, &c->classes[cls]) &&
+            !is_descendant(c, cls, owner) && !is_descendant(c, owner, cls)) continue;
+      }
+      return 1;
+    }
     if ((k != NK_CallNode && !nt_is_super_kind(k)) || !passes_block(c, id)) continue;
     if (k == NK_CallNode) {
       const char *cn = nt_str(nt, id, "name");
-      if ((sp_streq(cn, "send") || sp_streq(cn, "__send__") || sp_streq(cn, "public_send")) &&
-          spelled_name(nt, call_arg(nt, id, 0), name) != 0)
-        return 1;
-    }
-    if (k == NK_CallNode && sp_streq(nt_str(nt, id, "name"), name)) {
+      int send = is_send_family(cn) && spelled_name(nt, call_arg(nt, id, 0), name) != 0;
+      if (!sp_streq(cn, name) && !send) continue;
       int recv = nt_ref(nt, id, "receiver");
       TyKind rt = recv >= 0 ? comp_ntype(c, recv) : TY_UNKNOWN;
-      if (recv >= 0 && rt != TY_UNKNOWN && rt != TY_POLY && !ty_is_object(rt)) continue;
+      if (recv >= 0 && ty_is_object(rt)) {
+        int cls = ty_object_class(rt);
+        if (!is_descendant(c, cls, owner) && !is_descendant(c, owner, cls)) continue;
+      }
+      else if (recv >= 0 && rt != TY_UNKNOWN && rt != TY_POLY) continue;
+      else if (recv >= 0 && ct_cls_fact_excludes_subtree(c, recv, owner, 0)) continue;
       return 1;
     }
     if (nt_is_super_kind(k)) {
       const Scope *s = comp_scope_of(c, id);
       const char *m = s && s->name ? comp_scope_def_name(c, s) : NULL;
-      if (m && sp_streq(m, name)) return 1;
+      if (m && sp_streq(m, name) &&
+          (s->class_id < 0 || comp_class_is_module(c, &c->classes[s->class_id]) ||
+           is_descendant(c, s->class_id, owner))) return 1;
     }
   }
   return 0;
@@ -1864,10 +1878,10 @@ int g_cplan_inferring;
 static signed char *g_struct_conv_answer;
 static int g_struct_conv_cap;
 
-static int struct_conv_to_h_taken(Compiler *c, int id) {
+static int struct_conv_to_h_taken(Compiler *c, int id, int owner) {
   if (!g_cplan_inferring && id < g_struct_conv_cap && g_struct_conv_answer[id])
     return g_struct_conv_answer[id] == 1;
-  int taken = !program_calls_with_block(c, "to_h");
+  int taken = !program_calls_with_block(c, "to_h", owner);
   if (g_cplan_inferring) {
     if (id >= g_struct_conv_cap) {
       int cap = id + 1 > 2 * g_struct_conv_cap ? id + 1 : 2 * g_struct_conv_cap;
@@ -1888,7 +1902,7 @@ static int cplan_struct_conv_super(Compiler *c, int id, const Scope *s, const ch
              (!is_data && (sp_streq(uname, "to_a") || sp_streq(uname, "values")));
   if (!conv || cplan_super_argc(c, id, s) != 0) return 0;
   if (!super_forwards_caller_block(c, id)) return 0;
-  return !sp_streq(uname, "to_h") || struct_conv_to_h_taken(c, id);
+  return !sp_streq(uname, "to_h") || struct_conv_to_h_taken(c, id, s->class_id);
 }
 
 /* Does class cid's chain reach BasicObject through the program's classes and modules alone, Object and

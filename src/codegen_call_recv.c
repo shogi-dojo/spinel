@@ -742,7 +742,20 @@ static int emit_array_block_index(Compiler *c, int id, int recv, TyKind rt, cons
     else
       buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_%sArray_length(_t%d); _t%d++) {\n",
                  ti, ti, k, trecv, ti);
-    if (bp) {
+    int np = 0; while (block_param_name(c, block, np)) np++;
+    if (rt == TY_POLY_ARRAY && block_binds_gathered(c, block)) {
+      char vals[96];
+      snprintf(vals, sizeof vals, "sp_yielded_args(0, sp_PolyArray_get(_t%d, _t%d))", trecv, ti);
+      emit_boxed_step_binds(c, block, vals, g_pre, g_indent + 1, 0);
+    }
+    else if (rt == TY_POLY_ARRAY && np >= 2 && !block_param_is_multi(c, block, 0)) {
+      int te = ++g_tmp;
+      emit_indent(g_pre, g_indent + 1);
+      buf_printf(g_pre, "sp_RbVal _t%d = sp_PolyArray_get(_t%d, _t%d); SP_GC_ROOT_RBVAL(_t%d);\n",
+                 te, trecv, ti, te);
+      emit_autosplat_params(c, block, np, te, g_indent + 1);
+    }
+    else if (bp) {
       emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "lv_%s = ", bp);
       bp_elem_read(c, block, bpo, k, trecv, ti, g_pre); buf_puts(g_pre, ";\n");
     }
@@ -2066,15 +2079,32 @@ static int emit_poly_array_call(Compiler *c, int id, Buf *b, const NodeTable *nt
       buf_printf(g_pre, "sp_PolyArray *_t%d = %s; SP_GC_ROOT(_t%d);\n", trecv, rb.p ? rb.p : "NULL", trecv); free(rb.p);
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "sp_%sHash *_t%d = sp_%sHash_new(); SP_GC_ROOT(_t%d);\n", hn, th, hn, th);
-      /* (the element's shadow is no rooted local of the function's: each
-         element passes through one temp rooted for the whole walk, as the
-         block or a trap its step's poll runs may take it out of the array) */
-      int tel = bp ? ++g_tmp : -1;
-      if (bp) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);\n", tel, tel); }
+      int gathered = block_binds_gathered(c, blk);
+      int np = 0; while (block_param_name(c, blk, np)) np++;
+      int autosplat = np >= 2 && !block_param_is_multi(c, blk, 0);
+      /* Keep the yielded element rooted even if the block removes it from the array. */
+      int tel = bp || gathered ? ++g_tmp : -1;
+      if (tel >= 0) {
+        emit_indent(g_pre, g_indent);
+        buf_printf(g_pre, "sp_RbVal _t%d = sp_box_nil(); SP_GC_ROOT_RBVAL(_t%d);\n", tel, tel);
+      }
       emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_PolyArray_length(_t%d); _t%d++) {\n",
                  ti, ti, trecv, ti);
-      if (bp) { emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_RbVal lv_%s = (_t%d = sp_PolyArray_get(_t%d, _t%d));\n", bp, tel, trecv, ti); }
+      if (tel >= 0) {
+        emit_indent(g_pre, g_indent + 1);
+        buf_printf(g_pre, "_t%d = sp_PolyArray_get(_t%d, _t%d);\n", tel, trecv, ti);
+      }
+      if (gathered) {
+        char vals[64]; snprintf(vals, sizeof vals, "sp_yielded_args(0, _t%d)", tel);
+        emit_boxed_step_binds(c, blk, vals, g_pre, g_indent + 1, 0);
+      }
+      else if (autosplat)
+        emit_autosplat_params(c, blk, np, tel, g_indent + 1);
+      else if (bp) {
+        emit_indent(g_pre, g_indent + 1);
+        buf_printf(g_pre, "sp_RbVal lv_%s = _t%d;\n", bp, tel);
+      }
       emit_iter_step_lead(c, body, bn - 1, g_pre, g_indent + 1);
       int sv = g_indent; g_indent++;
       Buf kb; memset(&kb, 0, sizeof kb);

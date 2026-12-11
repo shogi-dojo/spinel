@@ -699,7 +699,8 @@ class Time
     getutc.strftime('%a, %d %b %Y %T GMT')
   end
 
-  unless method_defined?(:xmlschema)
+  # Spinel supplies these formatters when the time feature loads.
+  unless RUBY_ENGINE == "spinel" || method_defined?(:xmlschema)
     #
     # Returns a string which represents the time as a dateTime defined by XML
     # Schema:
@@ -730,5 +731,5 @@ class Time
       s << (utc? ? 'Z' : strftime("%:z"))
     end
   end
-  alias iso8601 xmlschema unless method_defined?(:iso8601)
+  alias iso8601 xmlschema unless RUBY_ENGINE == "spinel" || method_defined?(:iso8601)
 end
