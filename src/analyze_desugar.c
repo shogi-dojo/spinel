@@ -7858,6 +7858,7 @@ static int cvb_name_written(const NodeTable *nt, const char *m) {
   return 0;
 }
 static int disp_raise_parts(Compiler *c, const char *name, int em, int recv, int args, int ar, int vcall);
+static int spl_call(NodeTable *nt, int recv, const char *name, const int *argv, int argc, int blk);
 /* `r.m(args)` on a boxed receiver, where m is a class method of a builtin
    class the value can be (Time.now, Time.at): the dispatch knows the
    program's class methods only, so a Time read back out of an Array raised
@@ -7880,6 +7881,36 @@ static int cvb_may_hold_builtin_object(Compiler *c, const ClsSet *rs, const char
   int k = comp_builtin_class_named(c, bn);
   if (k >= 0 && k < c->cls_fact_ncls && cls_set_has(rs, k + c->cls_fact_ncls)) return 1;
   return is_builtin_module_name(bn) && rs->bv && rs->bc && cls_bk_has(rs, CORE_MODULE);
+}
+/* Kernel's arm of cvb_split for a count its function nm does not take
+   (`rel.select(*cols)` of an empty splat, beside a Kernel read as a value):
+   CRuby's ArgumentError, after the arguments are evaluated. A Kernel arm
+   loses its receiver (desugar_kernel_recv), and a bare call of that count is
+   refused at compile time. -1 where Kernel's function takes the count, or
+   its counts are not known. */
+static int cvb_kernel_arity_raise(NodeTable *nt, const char *nm, int argc, const int *argv) {
+  if (!bop_kernel_fn_named(nm) || bop_kernel_fn(nm, argc, 0, -1)) return -1;
+  int lo = 127, hi = 0;
+  const BuiltinOp *r;
+  for (int i = 0; (r = bop_kernel_fn_row(i)); i++) {
+    if (!sp_streq(r->name, nm) || r->block == BF_REQUIRED) continue;
+    if (r->argc_min < lo) lo = r->argc_min;
+    if (r->argc_max > hi) hi = r->argc_max;
+  }
+  if (argc >= lo && argc <= hi) return -1;
+  char msg[128], want[32];
+  if (hi == 127) snprintf(want, sizeof want, "%d+", lo);
+  else if (hi == lo) snprintf(want, sizeof want, "%d", lo);
+  else snprintf(want, sizeof want, "%d..%d", lo, hi);
+  snprintf(msg, sizeof msg, "wrong number of arguments (given %d, expected %s)", argc, want);
+  int rargs[2] = { ast_const_read(nt, "ArgumentError"), ast_str(nt, msg) };
+  int *st = sp_xmalloc(sizeof(int) * (size_t)(argc + 1));
+  for (int a = 0; a < argc; a++) st[a] = nt_clone_subtree(nt, argv[a]);
+  st[argc] = spl_call(nt, -1, "raise", rargs, 2, -1);
+  int pn = nt_new_node(nt, "ParenthesesNode");
+  nt_node_set_ref(nt, pn, "body", ast_stmts(nt, st, argc + 1));
+  free(st);
+  return pn;
 }
 static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int nb) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -8071,11 +8102,14 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
     if (kref != CLASS_REF_NONE) comp_node_set_class(c, kc, kref);
     int kc2 = nt_clone_subtree(nt, kc);
     if (kref != CLASS_REF_NONE) comp_node_set_class(c, kc2, kref);
-    int arm = nt_clone_subtree(nt, id);
-    nt_node_set_ref(nt, arm, "receiver", kc2);
-    nt_node_set_int(nt, arm, "cvb_split", 1);
-    /* the pass that makes `K.now` a K ran before this arm existed */
-    if (i >= ntime0) an_rewrite_array_subclass_new(c, arm);
+    int arm = armk[i] < 0 && is_kernel_module_name(arms[i]) ? cvb_kernel_arity_raise(nt, nm, argc, argv) : -1;
+    if (arm < 0) {
+      arm = nt_clone_subtree(nt, id);
+      nt_node_set_ref(nt, arm, "receiver", kc2);
+      nt_node_set_int(nt, arm, "cvb_split", 1);
+      /* the pass that makes `K.now` a K ran before this arm existed */
+      if (i >= ntime0) an_rewrite_array_subclass_new(c, arm);
+    }
     int test = fwd_new_call(nt, nt_clone_subtree(nt, recv), "equal?", kc);
     nt_mark_builtin_call(nt, test);   /* the compiler's identity test: a program's own `equal?` on the value's class does not answer it */
     int ys = nt_new_node(nt, "StatementsNode"), ns = nt_new_node(nt, "StatementsNode");
