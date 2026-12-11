@@ -28398,13 +28398,12 @@ static int desugar_builtin_enum_calls_held(Compiler *c) {
     }
     /* (any other boxed receiver: a class of its own definition is dispatched below) */
     if (!ok) continue;
-    /* after the fixpoint (an_phase_enum_late) only a block the program
-       wrote, or none: one given by `&` (`&blk`, or `&:m`, which the parser
-       writes as `{ |_spx| _spx.m }`) is typed by passes that do not run
-       again there, and such a call keeps its route as before */
-    {
-      int lb = nt_ref(nt, id, "block");
-      if (g_enum_late && lb >= 0 && (nt_kind(nt, lb) != NK_BlockNode || enum_sym_proc_block(nt, lb))) continue; }
+    /* Keep the existing fallback for a forwarded block after the fixpoint.
+       Array#group_by has no separate emitter, and a Symbol block already
+       has the one-parameter literal shape the late block inference can bind. */
+    int lb = nt_ref(nt, id, "block");
+    if (g_enum_late && lb >= 0 && (nt_kind(nt, lb) != NK_BlockNode ||
+        (enum_sym_proc_block(nt, lb) && !(ty_is_array(rt) && sp_streq(name, "group_by"))))) continue;
     int copy = (int)nt_int(nt, id, "enum_copy", -1);
     if (copy < 0 || copy >= nt->count) continue;   /* no copy was made for this site */
     /* a call marked the builtin's (a bound Method wrapper's that stands for

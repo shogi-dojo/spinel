@@ -56166,14 +56166,14 @@ static int desugar_env_call_recv_hold(Compiler *c) {
   return n > 0;
 }
 int g_enum_late;   /* desugar_builtin_enum_calls runs for an_phase_enum_late */
-static void an_phase_enum_late(Compiler *c) {
+static int an_phase_enum_late(Compiler *c, int first) {
   g_enum_late = 1;
-  refuse_deferred_splat_forwards(c);
+  if (first) refuse_deferred_splat_forwards(c);
   int any = AN_PASS("desugar_poly_to_h_block_late", desugar_poly_to_h_block_late(c));
   any |= AN_PASS("desugar_builtin_enum_calls_late", desugar_builtin_enum_calls(c));
   any |= AN_PASS("desugar_env_call_recv_hold", desugar_env_call_recv_hold(c));   /* (ahead of the enumeration: the call it holds is then one on a variable) */
   any |= AN_PASS("desugar_env_enum_late", desugar_env_enum(c));   /* a variable holding ENV, its type settled */
-  if (!any) { g_enum_late = 0; return; }
+  if (!any) { g_enum_late = 0; return 0; }
   AN_PASS_V("mark_empty_literal_args", mark_empty_literal_args(c));
   /* The types widen until they settle, and then the rewrite looks again
      for a call they settled for: the loop ends only where both found
@@ -56208,6 +56208,7 @@ static void an_phase_enum_late(Compiler *c) {
   free(rc.seen);
   infer_memo_boundary();
   g_enum_late = 0;
+  return 1;
 }
 /* A String mutator's receiver that a program method answers (a reader's
    String, `c.name << "x"`) is mutated through the handle the call's view
@@ -56666,9 +56667,15 @@ void analyze_program(Compiler *c) {
   an_pass_report();
   an_shadow_report();
   AN_PHASE("post_fixpoint", an_phase_post_fixpoint(c));
-  AN_PHASE("enum_late", an_phase_enum_late(c));
+  AN_PHASE("enum_late", an_phase_enum_late(c, 1));
   AN_PHASE("procs", an_phase_procs(c));
   AN_PHASE("method_backstops", an_phase_method_backstops(c));
+  /* A backstop can give a method's parameters their first types, such as
+     an initialize reached through a version entry. Lower Enumerable calls
+     whose receiver only became typed then, before the final proc pass. */
+  int enum_changed;
+  AN_PHASE("enum_after_backstops", enum_changed = an_phase_enum_late(c, 0));
+  if (enum_changed) AN_PHASE("procs_after_backstops", an_phase_procs(c));
   AN_STEP_V("an_enum_each_hop_unwrap_late", an_enum_each_hop_unwrap_late(c));
   NodeTypes promoted = { NULL, 0 };
   AN_PHASE("late_widen", an_phase_late_widen(c, &promoted));
