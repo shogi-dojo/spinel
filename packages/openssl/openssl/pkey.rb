@@ -274,17 +274,21 @@ module OpenSSL
 
       # CRuby's PKey#sign: ECDSA over the named digest of the data, answered
       # as the DER signature CRuby answers (sign_raw is JOSE's r || s), and
-      # ArgumentError for a public-only key, as in CRuby.
+      # ArgumentError for a public-only key, as in CRuby. A nil digest is
+      # OpenSSL's default for an EC key, SHA256.
       def sign(digest, data)
         raise ArgumentError, "private key is needed" if public_only?
-        dsa_sign_asn1(hash_of(digest, data))
+        dsa_sign_asn1(hash_of(digest.nil? ? "SHA256" : digest, data))
       end
 
       # CRuby's PKey#verify over a DER signature: true or false, and
       # PKeyError for bytes that are not a DER signature at all, as CRuby's
-      # EVP_DigestVerify raises.
+      # EVP_DigestVerify raises. An empty signature is false, CRuby's
+      # answer over OpenSSL 4 (over OpenSSL 3.0 it raises).
       def verify(digest, signature, data)
-        dsa_verify_asn1(hash_of(digest, data), signature)
+        hash = hash_of(digest.nil? ? "SHA256" : digest, data)
+        signature = OpenSSL.send(:comparison_string, signature)
+        !signature.empty? && dsa_verify_asn1(hash, signature)
       end
 
       private
@@ -386,7 +390,9 @@ module OpenSSL
       def raw_public_key
         return @public_bytes.dup unless @public_bytes.nil?
         raise RuntimeError, "PKey is not initialized" if @seed.nil?
-        Native.ed25519_public(@seed)
+        bytes = Native.ed25519_public(@seed)
+        raise PKeyError, Native.last_error if bytes.empty?
+        bytes
       end
 
       def sign(digest, data)
@@ -473,7 +479,7 @@ module OpenSSL
       # Not CRuby's: a key over its components, without reading anything.
       def self.build(n_bytes, e_bytes, private_der)
         key = allocate
-        key.components!(n_bytes, e_bytes, private_der)
+        key.send(:components!, n_bytes, e_bytes, private_der)
         key
       end
 
@@ -490,10 +496,12 @@ module OpenSSL
           key = RSA.pkcs1_public(source)
           raise PKeyError, "Neither PUB key nor PRIV key" if key.nil?
         else
-          raise PKeyError, "incorrect pkey type: id-ecPublicKey" if blob.getbyte(0) < 2
+          kind = blob.getbyte(0)
+          raise PKeyError, "incorrect pkey type: id-ecPublicKey" if kind < 2
+          raise PKeyError, "incorrect pkey type: ED25519" if kind >= 4
           key = RSA.from_read(blob)
         end
-        components!(key.n_bytes, key.e_bytes, key.private_der)
+        components!(key.n_bytes, key.e_bytes, key.private? ? key.to_der : "")
       end
 
       # Not CRuby's: an RSAPublicKey SEQUENCE { modulus, publicExponent }
@@ -501,8 +509,8 @@ module OpenSSL
       def self.pkcs1_public(der)
         node = begin
           ASN1.decode(der)
-        rescue ASN1::ASN1Error
-          nil
+        rescue ASN1::ASN1Error, NotImplementedError
+          nil   # no DER, or a node ASN1.decode does not read: not this key
         end
         return nil unless node.is_a?(ASN1::Sequence)
         parts = node.value
@@ -519,11 +527,8 @@ module OpenSSL
         @n_bytes = n_bytes
         @e_bytes = e_bytes
         @private_der = private_der
-        self
       end
-
-      # Not CRuby's: the PKCS#1 DER of the private half, "" for a public key.
-      def private_der = @private_der
+      private :components!
 
       def public?
         true

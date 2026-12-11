@@ -29,10 +29,19 @@ p pub.verify("SHA384", key.sign("SHA384", "d"), "d")
 p pub.verify("SHA512", key.sign("SHA512", "d"), "d")
 p pub.verify("SHA256", key.sign("SHA384", "d"), "d")  # signed with another digest
 
+p pub.verify(nil, key.sign(nil, "d"), "d")            # no digest named: SHA256
+p pub.verify("SHA256", key.sign(nil, "d"), "d")
+
 # A raw r || s signature is not DER.
 begin
   p pub.verify("SHA256", key.sign_raw("SHA256", "signing input"), "signing input")
 rescue OpenSSL::PKey::PKeyError => e
+  p e.class
+end
+
+begin
+  key.sign("NOPE", "x")
+rescue OpenSSL::Digest::DigestError => e
   p e.class
 end
 
