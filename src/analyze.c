@@ -1864,6 +1864,26 @@ void compute_reachable(Compiler *c, int typed) {
         cr_live_collect(&lv, s, pn, -1, 0);
     }
   }
+  /* A proc form is written out wherever its source is reached
+     (proc_form_live), and its calls bind the source's methods but for one
+     copied per argument type (make_type_clones): a parameter the source has
+     typed is boxed in the proc form, so the source's call goes to a type
+     clone and the proc form's to the method itself. What such a call of the
+     proc form binds is reached with the source. */
+  unsigned char *split = sp_xcalloc((size_t)c->nscopes + 1, 1);
+  for (int s = 0; s < c->nscopes; s++)
+    if (c->scopes[s].ts_source) split[s] = split[c->scopes[s].ts_source - 1] = 1;
+  for (int s = 0; s < c->nscopes; s++) {
+    int si = proc_form_source(c, s);
+    for (int i = 0; si >= 0 && i < sc_n[s]; i++) {
+      const char *call = scope_calls[s][i];
+      int t = call[0] == '\x01' ? atoi(call + 1) : -1;
+      if (t < 0 || t >= c->nscopes || !split[t]) continue;
+      SP_VEC_ENSURE(scope_calls[si], sc_cap[si], sc_n[si] + 1, 8);
+      scope_calls[si][sc_n[si]++] = sp_xstrdup(call);
+    }
+  }
+  free(split);
   free(ext_copied);
   ic_scope(c, 0);
   cr_collect_program_end(c, &scope_calls[0], &sc_n[0], &sc_cap[0]);
